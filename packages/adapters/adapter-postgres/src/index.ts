@@ -85,7 +85,12 @@ export function postgresAdapter(options: PostgresAdapterOptions): PostgresDataba
   };
 }
 
-const databaseScope = new AsyncLocalStorage<Map<string, PostgresDrizzleClient>>();
+interface ScopedEntry {
+  db: PostgresDrizzleClient;
+  pool: Pool;
+}
+
+const databaseScope = new AsyncLocalStorage<Map<string, ScopedEntry>>();
 
 export class DatabaseScopeError extends Error {
   constructor(message: string) {
@@ -97,10 +102,22 @@ export class DatabaseScopeError extends Error {
 /**
  * Opens the invocation's database scope. Nested calls join the enclosing scope.
  * Required around Worker entrypoints that use {@link hyperdriveAdapter}.
+ * Cleans up any `pg.Pool` created in this scope on exit so idle timers and
+ * sockets are never retained across invocations.
  */
 export function withDatabaseScope<T>(fn: () => Promise<T>): Promise<T> {
   if (databaseScope.getStore()) return fn();
-  return databaseScope.run(new Map(), fn);
+  const entries = new Map<string, ScopedEntry>();
+  return databaseScope.run(entries, async () => {
+    try {
+      return await fn();
+    } finally {
+      for (const { pool } of entries.values()) {
+        void pool.end().catch(() => undefined);
+      }
+      entries.clear();
+    }
+  });
 }
 
 function scopeClient(connectionString: string): PostgresDrizzleClient {
@@ -111,18 +128,12 @@ function scopeClient(connectionString: string): PostgresDrizzleClient {
     );
   }
   const existing = store.get(connectionString);
-  if (existing) return existing;
+  if (existing) return existing.db;
 
-  // max: 5 — measured on Workers + Hyperdrive: max=1 hangs when an outer query
-  // runs while a transaction holds the only connection (checkout validation hooks).
-  // Do not call pool.end(); Cloudflare tears down connections when the invocation ends.
-  // connectionTimeoutMillis: pg's default 0 waits forever for a free connection, which would turn a
-  // pool deadlock (every connection held by a transaction waiting on an outer query) into a silent
-  // hang. 30 s leaves room for imports queued behind slow transactions; Hyperdrive kills a query at 60 s.
   const pool = new Pool({ connectionString, max: 5, connectionTimeoutMillis: 30_000 });
   attachPoolErrorHandler(pool);
   const db = drizzleFromPool(pool);
-  store.set(connectionString, db);
+  store.set(connectionString, { db, pool });
   return db;
 }
 

@@ -157,6 +157,43 @@ describe("JobCoordinatorLogic", () => {
     await expect(logic.release("key", "pending-1")).resolves.toEqual({ next: "new" });
   });
 
+  it("shards 3,000 non-superseding exclusive jobs across bounded KV keys (<8 KiB each) and drains FIFO", async () => {
+    const map = new Map<string, unknown>();
+    const storage: CoordinatorStorage = {
+      async get<T>(k: string) { return map.get(k) as T | undefined; },
+      async put<T>(k: string, v: T) {
+        const serialized = JSON.stringify(v);
+        // Strictly enforce far below Cloudflare's 128 KiB DO KV value cap
+        if (serialized.length > 8 * 1024) {
+          throw new Error(`KV value for ${k} exceeded 8 KiB (${serialized.length} bytes)`);
+        }
+        map.set(k, v);
+      },
+      async delete(k: string | string[]) {
+        for (const key of Array.isArray(k) ? k : [k]) map.delete(key);
+      },
+    };
+    const logic = new JobCoordinatorLogic(storage);
+    const total = 3000;
+    for (let i = 0; i < total; i += 1) {
+      await enqueueWithStaleCheck(logic, "burst", false, `job-${i}`, `unused-hash-${i}`, alive);
+    }
+    const head = map.get("porulle-job-coordinator:burst") as { pendingHashes?: Record<string, string> };
+    expect(Object.keys(head.pendingHashes ?? {})).toHaveLength(0);
+
+    await expect(acquireWithStaleCheck(logic, "burst", "job-0", alive)).resolves.toBe("granted");
+    let current = "job-0";
+    let drained = 1;
+    for (;;) {
+      const { next } = await logic.release("burst", current);
+      if (!next) break;
+      expect(next).toBe(`job-${drained}`);
+      current = next;
+      drained += 1;
+    }
+    expect(drained).toBe(total);
+  });
+
   // --- Coalescing a superseding enqueue BEFORE a Workflow instance exists -------------------
   //
   // Today `enqueue` takes the turn and the CALLER then creates an instance regardless, so N

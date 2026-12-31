@@ -29,6 +29,8 @@ export function withTiming<T extends object>(
   logger: TimingLogger,
   slowThresholdMs = 100,
 ): T {
+  const wrapperCache = new Map<string, (...args: unknown[]) => unknown>();
+
   return new Proxy(service, {
     get(target, prop, receiver) {
       const value = Reflect.get(target, prop, receiver);
@@ -42,7 +44,10 @@ export function withTiming<T extends object>(
       const methodName = String(prop);
       if (methodName.startsWith("_")) return value;
 
-      return function proxiedMethod(this: unknown, ...args: unknown[]) {
+      const cached = wrapperCache.get(methodName);
+      if (cached !== undefined) return cached;
+
+      const wrapped = function proxiedMethod(this: unknown, ...args: unknown[]) {
         const start = performance.now();
 
         // Call the original method
@@ -85,6 +90,9 @@ export function withTiming<T extends object>(
 
         return result;
       };
+
+      wrapperCache.set(methodName, wrapped);
+      return wrapped;
     },
   });
 }
