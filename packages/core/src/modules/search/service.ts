@@ -216,9 +216,14 @@ export class SearchService {
       canReadUnpublishedCatalog(actor) ? undefined : { status: "active", isVisible: true },
       ctx,
     );
-    return Promise.all(
-      entities.map((entity) => this.buildDocument(entity, ctx)),
-    );
+    const docs: SearchDocument[] = [];
+    const CHUNK = 50;
+    for (let i = 0; i < entities.length; i += CHUNK) {
+      const batch = entities.slice(i, i + CHUNK);
+      const built = await Promise.all(batch.map((entity) => this.buildDocument(entity, ctx)));
+      docs.push(...built);
+    }
+    return docs;
   }
 
   private matchesFilters(
@@ -357,11 +362,14 @@ export class SearchService {
         (canReadUnpublishedCatalog(actor) ||
           (hit.document.status === "active" && hit.document.isVisible !== false)),
       );
+      const allHitsPassed = hits.length === result.value.hits.length;
       return Ok({
         ...result.value,
         hits,
-        total: hits.length,
-        facets: this.computeFacets(hits.map((hit) => hit.document), params.facets),
+        total: allHitsPassed ? result.value.total : hits.length,
+        facets: allHitsPassed && result.value.facets
+          ? result.value.facets
+          : this.computeFacets(hits.map((hit) => hit.document), params.facets),
       });
     }
 
@@ -443,7 +451,13 @@ export class SearchService {
         organizationId,
       });
       if (!result.ok) return result;
-      const visibleTitles = new Set((await this.allDocuments(ctx)).map((document) => document.title));
+      if (result.value.length === 0) return Ok([]);
+      const visibleTitles = await this.deps.catalogRepository.findVisibleTitlesIn(
+        organizationId,
+        result.value,
+        canReadUnpublishedCatalog(actor),
+        ctx,
+      );
       return Ok(result.value.filter((title) => visibleTitles.has(title)));
     }
 

@@ -5,18 +5,22 @@ export interface Pagination {
   totalPages: number;
 }
 
-export function paginate<T>(items: T[], page: number, limit: number): { items: T[]; pagination: Pagination } {
+export function buildPagination(total: number, page: number, limit: number): Pagination {
   const safeLimit = Math.max(1, limit);
   const safePage = Math.max(1, page);
-  const start = (safePage - 1) * safeLimit;
-  const sliced = items.slice(start, start + safeLimit);
   return {
-    items: sliced,
-    pagination: {
-      page: safePage,
-      limit: safeLimit,
-      total: items.length,
-      totalPages: Math.max(1, Math.ceil(items.length / safeLimit)),
-    },
+    page: safePage,
+    limit: safeLimit,
+    total,
+    totalPages: Math.max(1, Math.ceil(total / safeLimit)),
+  };
+}
+
+export function paginate<T>(items: T[], page: number, limit: number): { items: T[]; pagination: Pagination } {
+  const pagination = buildPagination(items.length, page, limit);
+  const start = (pagination.page - 1) * pagination.limit;
+  return {
+    items: items.slice(start, start + pagination.limit),
+    pagination,
   };
 }

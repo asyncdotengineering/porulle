@@ -1,4 +1,4 @@
-import { eq, and, asc, count, desc, getTableColumns, gt, inArray, isNull, lt, max, ne, or, sql, type SQL } from "drizzle-orm";
+import { eq, and, asc, count, desc, exists, getTableColumns, gt, inArray, isNull, lt, max, ne, or, sql, type SQL } from "drizzle-orm";
 import type { TxContext } from "../../../kernel/database/tx-context.js";
 import { CommerceNotFoundError } from "../../../kernel/errors.js";
 import type {
@@ -169,6 +169,167 @@ export class CatalogRepository {
       .select()
       .from(sellableEntities)
       .where(conditions.length === 1 ? conditions[0] : and(...conditions));
+  }
+
+  /**
+   * SQL-pushed filtered, sorted, paginated entity listing. Pushes category,
+   * brand, and customField membership into SQL `EXISTS` predicates and applies
+   * `ORDER BY` + `LIMIT`/`OFFSET` inside PostgreSQL so isolate memory is O(page).
+   */
+  async findEntitiesPaged(
+    orgId: string,
+    filter: {
+      type?: string;
+      status?: string;
+      isVisible?: boolean;
+      sourceStoreIds?: string[];
+      categoryId?: string;
+      brandId?: string;
+      customField?: { fieldName: string; value: unknown };
+    },
+    sort?: { field: "createdAt" | "updatedAt" | "slug"; direction: "asc" | "desc" },
+    pagination?: { limit: number; offset: number },
+    ctx?: TxContext,
+  ): Promise<{ items: SellableEntity[]; total: number }> {
+    if (filter.sourceStoreIds && filter.sourceStoreIds.length === 0) {
+      return { items: [], total: 0 };
+    }
+    const db = this.getDb(ctx);
+    const conditions: SQL[] = [eq(sellableEntities.organizationId, orgId)];
+
+    if (filter.type) {
+      conditions.push(eq(sellableEntities.type, filter.type));
+    }
+    if (filter.status) {
+      conditions.push(eq(sellableEntities.status, filter.status as SellableEntity["status"]));
+    }
+    if (filter.isVisible !== undefined) {
+      conditions.push(eq(sellableEntities.isVisible, filter.isVisible));
+    }
+    if (filter.sourceStoreIds) {
+      conditions.push(inArray(sellableEntities.sourceStoreId, filter.sourceStoreIds));
+    }
+    if (filter.categoryId) {
+      conditions.push(
+        exists(
+          db
+            .select({ one: sql`1` })
+            .from(entityCategories)
+            .where(
+              and(
+                eq(entityCategories.entityId, sellableEntities.id),
+                eq(entityCategories.categoryId, filter.categoryId),
+              ),
+            ),
+        ),
+      );
+    }
+    if (filter.brandId) {
+      conditions.push(
+        exists(
+          db
+            .select({ one: sql`1` })
+            .from(entityBrands)
+            .where(
+              and(
+                eq(entityBrands.entityId, sellableEntities.id),
+                eq(entityBrands.brandId, filter.brandId),
+              ),
+            ),
+        ),
+      );
+    }
+    if (filter.customField) {
+      const { fieldName, value } = filter.customField;
+      const valueConds: SQL[] = [
+        eq(sellableCustomFields.entityId, sellableEntities.id),
+        eq(sellableCustomFields.fieldName, fieldName),
+        eq(sellableCustomFields.status, "approved"),
+      ];
+      if (typeof value === "string") {
+        valueConds.push(eq(sellableCustomFields.textValue, value));
+      } else if (typeof value === "number") {
+        valueConds.push(eq(sellableCustomFields.numberValue, value));
+      } else if (typeof value === "boolean") {
+        valueConds.push(eq(sellableCustomFields.booleanValue, value));
+      } else if (value instanceof Date) {
+        valueConds.push(eq(sellableCustomFields.dateValue, value));
+      } else {
+        valueConds.push(sql`${sellableCustomFields.jsonValue} = ${JSON.stringify(value)}::jsonb`);
+      }
+      conditions.push(
+        exists(
+          db
+            .select({ one: sql`1` })
+            .from(sellableCustomFields)
+            .where(and(...valueConds)),
+        ),
+      );
+    }
+
+    const whereClause = conditions.length === 1 ? conditions[0] : and(...conditions);
+
+    const sortColumn =
+      sort?.field === "slug"
+        ? sellableEntities.slug
+        : sort?.field === "updatedAt"
+          ? sellableEntities.updatedAt
+          : sellableEntities.createdAt;
+    const orderExpr =
+      sort?.direction === "asc" ? asc(sortColumn) : desc(sortColumn);
+
+    const limit = Math.max(1, pagination?.limit ?? 20);
+    const offset = Math.max(0, pagination?.offset ?? 0);
+
+    const [items, countRows] = await Promise.all([
+      db
+        .select()
+        .from(sellableEntities)
+        .where(whereClause)
+        .orderBy(orderExpr, asc(sellableEntities.id))
+        .limit(limit)
+        .offset(offset),
+      db
+        .select({ total: count() })
+        .from(sellableEntities)
+        .where(whereClause),
+    ]);
+
+    return { items, total: Number(countRows[0]?.total ?? 0) };
+  }
+
+  /**
+   * Targeted visibility check for search typeahead suggestions (max 25 titles)
+   * without scanning the full catalog into isolate memory.
+   */
+  async findVisibleTitlesIn(
+    orgId: string,
+    candidateTitles: string[],
+    canReadUnpublished: boolean,
+    ctx?: TxContext,
+  ): Promise<Set<string>> {
+    if (candidateTitles.length === 0) return new Set();
+    const db = this.getDb(ctx);
+    const entityConds: SQL[] = [eq(sellableEntities.organizationId, orgId)];
+    if (!canReadUnpublished) {
+      entityConds.push(eq(sellableEntities.status, "active"));
+      entityConds.push(eq(sellableEntities.isVisible, true));
+    }
+    const [attrRows, slugRows] = await Promise.all([
+      db
+        .select({ title: sellableAttributes.title })
+        .from(sellableAttributes)
+        .innerJoin(sellableEntities, eq(sellableAttributes.entityId, sellableEntities.id))
+        .where(and(...entityConds, inArray(sellableAttributes.title, candidateTitles))),
+      db
+        .select({ slug: sellableEntities.slug })
+        .from(sellableEntities)
+        .where(and(...entityConds, inArray(sellableEntities.slug, candidateTitles))),
+    ]);
+    const visible = new Set<string>();
+    for (const row of attrRows) visible.add(row.title);
+    for (const row of slugRows) visible.add(row.slug);
+    return visible;
   }
 
   async createEntity(

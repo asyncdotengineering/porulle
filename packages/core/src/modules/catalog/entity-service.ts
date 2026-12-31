@@ -19,7 +19,7 @@ import type {
   HookContext,
 } from "../../kernel/hooks/types.js";
 import { Err, Ok, type Result } from "../../kernel/result.js";
-import { paginate } from "../../utils/pagination.js";
+import { buildPagination } from "../../utils/pagination.js";
 import type { CatalogWriteContext, TxContext } from "../../kernel/database/tx-context.js";
 import { createTxContext, isWriteContextTransactional } from "../../kernel/database/tx-context.js";
 import { canReadUnpublishedCatalog, isCatalogEntityVisible } from "./read-policy.js";
@@ -443,59 +443,51 @@ export class EntityService {
     }
     const listOrgId = resolveOrgIdForCommerce(resolvedActor, this.deps.config);
     const canReadUnpublished = canReadUnpublishedCatalog(resolvedActor);
-    let entities = await this.repo.findEntities(listOrgId, {
-      ...(processed.filter?.type ? { type: processed.filter.type } : {}),
-      ...(processed.filter?.sourceStoreIds ? { sourceStoreIds: processed.filter.sourceStoreIds } : {}),
-      ...(canReadUnpublished
-        ? (processed.filter?.status ? { status: processed.filter.status } : {})
-        : { status: "active", isVisible: true }),
-    }, ctx);
     const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    let categoryId: string | undefined;
     if (processed.filter?.category) {
       const catInput = processed.filter.category;
       let category = await this.repo.findCategoryBySlug(listOrgId, catInput, ctx);
       if (!category && isUUID.test(catInput)) category = await this.repo.findCategoryById(catInput, ctx, listOrgId);
       if (!category) return Err(new CommerceValidationError(`Category not found: "${catInput}".`));
-      const entityIds = await this.repo.findEntitiesByCategory(category.id, ctx);
-      entities = entities.filter((e) => new Set(entityIds).has(e.id));
+      categoryId = category.id;
     }
+
+    let brandId: string | undefined;
     if (processed.filter?.brand) {
       let brand = await this.repo.findBrandBySlug(listOrgId, processed.filter.brand, ctx);
       if (!brand && isUUID.test(processed.filter.brand)) {
         brand = await this.repo.findBrandById(processed.filter.brand, ctx, listOrgId);
       }
       if (brand) {
-        const brandEntityIds: string[] = [];
-        for (const entity of entities) {
-          const entityBrands = await this.repo.findEntityBrands(entity.id, ctx);
-          if (entityBrands.some((eb) => eb.brandId === brand!.id)) brandEntityIds.push(entity.id);
-        }
-        entities = entities.filter((e) => new Set(brandEntityIds).has(e.id));
+        brandId = brand.id;
       }
     }
-    if (processed.filter?.customField) {
-      const filteredIds: string[] = [];
-      for (const entity of entities) {
-        const fields = await this.repo.findCustomFieldsByEntityId(entity.id, ctx);
-        const matches = fields.some((field) => field.fieldName === processed.filter?.customField?.fieldName && getCustomFieldValue(field) === processed.filter.customField.value);
-        if (matches) filteredIds.push(entity.id);
-      }
-      entities = entities.filter((e) => new Set(filteredIds).has(e.id));
-    }
-    if (processed.sort) {
-      const direction = processed.sort.direction === "asc" ? 1 : -1;
-      entities.sort((a, b) => {
-        const first = a[processed.sort!.field];
-        const second = b[processed.sort!.field];
-        if (first instanceof Date && second instanceof Date) return (first.getTime() - second.getTime()) * direction;
-        return String(first).localeCompare(String(second)) * direction;
-      });
-    }
-    const page = processed.pagination?.page ?? 1;
-    const limit = processed.pagination?.limit ?? 20;
-    const paged = paginate(entities, page, limit);
-    const hydratedItems = await this.hydrateEntities(paged.items, undefined, ctx);
-    const result = { items: hydratedItems, pagination: paged.pagination };
+
+    const page = Math.max(1, processed.pagination?.page ?? 1);
+    const limit = Math.max(1, processed.pagination?.limit ?? 20);
+    const offset = (page - 1) * limit;
+
+    const { items: pageEntities, total } = await this.repo.findEntitiesPaged(
+      listOrgId,
+      {
+        ...(processed.filter?.type ? { type: processed.filter.type } : {}),
+        ...(processed.filter?.sourceStoreIds ? { sourceStoreIds: processed.filter.sourceStoreIds } : {}),
+        ...(canReadUnpublished
+          ? (processed.filter?.status ? { status: processed.filter.status } : {})
+          : { status: "active", isVisible: true }),
+        ...(categoryId ? { categoryId } : {}),
+        ...(brandId ? { brandId } : {}),
+        ...(processed.filter?.customField ? { customField: processed.filter.customField } : {}),
+      },
+      processed.sort,
+      { limit, offset },
+      ctx,
+    );
+
+    const hydratedItems = await this.hydrateEntities(pageEntities, undefined, ctx);
+    const result = { items: hydratedItems, pagination: buildPagination(total, page, limit) };
     const listTypeFilter = processed.filter?.type;
     const entityAfterHooks = listTypeFilter ? (this.deps.hooks.resolve(`catalog.${listTypeFilter}.afterList`) as CatalogListAfterHook[]) : [];
     const report = mergeHookReports(await runAfterHooks(globalAfterHooks, null, result, "list", context, (hook) => this.deps.hooks.runsInTransaction(hook)), await runAfterHooks(entityAfterHooks, null, result, "list", context, (hook) => this.deps.hooks.runsInTransaction(hook)));
