@@ -1,5 +1,14 @@
 # agentic-commerce-origin
 
+## 0.1.114
+
+### Patch Changes
+
+- Updated dependencies [[`953d2e0`](https://github.com/asyncdotengineering/porulle/commit/953d2e06b8c5c786723234b1db6c48c3a164f8ad)]:
+  - @porulle/core@0.90.0
+  - @porulle/adapter-postgres@0.90.0
+  - @porulle/adapter-stripe@0.90.0
+
 ## 0.1.113
 
 ### Patch Changes

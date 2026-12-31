@@ -1,5 +1,11 @@
 # @porulle/core
 
+## 0.90.0
+
+### Minor Changes
+
+- [#215](https://github.com/asyncdotengineering/porulle/pull/215) [`953d2e0`](https://github.com/asyncdotengineering/porulle/commit/953d2e06b8c5c786723234b1db6c48c3a164f8ad) Thanks [@octalpixel](https://github.com/octalpixel)! - Lazily import and mount each core REST domain router on its first matching request in production (`lazyRoutes`, default `true` when `NODE_ENV === "production"` and `exposeOpenApiSpec` is false), and pre-split guard/route path segments in `findUncoveredRoutes` to reduce cold-isolate `createServer()` CPU and heap overhead without altering route-coverage enforcement or request behavior.
+
 ## 0.89.0
 
 ## 0.88.0

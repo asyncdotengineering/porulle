@@ -1,5 +1,12 @@
 # @porulle/adapter-resend
 
+## 0.90.0
+
+### Patch Changes
+
+- Updated dependencies [[`953d2e0`](https://github.com/asyncdotengineering/porulle/commit/953d2e06b8c5c786723234b1db6c48c3a164f8ad)]:
+  - @porulle/core@0.90.0
+
 ## 0.89.0
 
 ### Patch Changes
