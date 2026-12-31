@@ -558,6 +558,12 @@ export interface CommerceConfig {
    * Default: `true` in development, `false` in production.
    */
   exposeOpenApiSpec?: boolean;
+  /**
+   * Lazily import and mount each core REST domain router on its first matching request
+   * instead of loading all 24 domain route modules during `createServer()`.
+   * Default: `true` in production when `exposeOpenApiSpec` is false; `false` otherwise.
+   */
+  lazyRoutes?: boolean;
   /** Rate limiting overrides. */
   rateLimits?: {
     /** Requests per minute for general API. Default: 100. */
