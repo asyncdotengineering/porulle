@@ -79,4 +79,64 @@ describe("adapter-r2", () => {
     if (!listedAfterDelete.ok) return;
     expect(listedAfterDelete.value).toHaveLength(0);
   });
+
+  it("streams ReadableStream uploads via R2 multipart upload for >5 MiB payloads without toArrayBuffer", async () => {
+    const uploadedParts: Array<{ partNumber: number; size: number }> = [];
+    let completed = false;
+    let putCalled = false;
+
+    const adapter = r2StorageAdapter({
+      bucketName: "assets",
+      bucket: {
+        async put() {
+          putCalled = true;
+        },
+        async createMultipartUpload() {
+          return {
+            async uploadPart(partNumber, value) {
+              const size = value instanceof ArrayBuffer ? value.byteLength : (value as ArrayBufferView).byteLength;
+              uploadedParts.push({ partNumber, size });
+              return { partNumber, etag: `etag-${partNumber}` };
+            },
+            async complete() {
+              completed = true;
+            },
+            async abort() {},
+          };
+        },
+        async get() {
+          return null;
+        },
+        async delete() {},
+        async list() {
+          return { objects: [] };
+        },
+      },
+    });
+
+    const totalSize = 6 * 1024 * 1024;
+    const chunkSize = 1024 * 1024;
+    let emitted = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (emitted >= totalSize) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(new Uint8Array(chunkSize));
+        emitted += chunkSize;
+      },
+    });
+
+    const res = await adapter.upload("catalog/large.jpg", stream, "image/jpeg");
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value.size).toBe(totalSize);
+    expect(putCalled).toBe(false);
+    expect(completed).toBe(true);
+    expect(uploadedParts).toEqual([
+      { partNumber: 1, size: 5 * 1024 * 1024 },
+      { partNumber: 2, size: 1 * 1024 * 1024 },
+    ]);
+  });
 });
