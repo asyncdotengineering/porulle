@@ -1,5 +1,21 @@
 # @porulle/jobs-cloudflare
 
+## 0.91.0
+
+### Minor Changes
+
+- Close structural OOM, full-table scan, and unbounded in-memory failure modes under 128 MiB Cloudflare Workers isolates:
+
+  - Zero-buffering `streamingBodyLimit` middleware (lazy byte counter with `highWaterMark: 0`, rejects unauthenticated requests with 0 body bytes read and supports `:param` templates in `uploadPaths`), streaming multipart + raw binary `POST /api/media/upload`, and streaming `r2StorageAdapter` (`FixedLengthStream` + 5 MiB R2 multipart upload + bounded `list()`). ([#216](https://github.com/asyncdotengineering/porulle/issues/216))
+  - SQL pushdown for `pgSearchAdapter` facets/totals + batched 50-doc indexing, `SearchService.suggest` without full-catalog loads, and SQL-paged `CatalogRepository.findEntitiesPaged`, `OrderRepository.findPaged`/`getCustomerTotals`, and `CartRepository.listPaged`. ([#217](https://github.com/asyncdotengineering/porulle/issues/217))
+  - Chunked 10-item `importProducts` transactions with per-chunk revision flushes, batched checkout validation & single-tx `InventoryService.reserveMany`, timer-free bounded LRU `BoundedRateLimitStore` across all 6 built-in rate limiters, and size-guarded response cloning in `auditMiddleware` and server error formatting. ([#218](https://github.com/asyncdotengineering/porulle/issues/218))
+  - Sharded KV queue (`SHARD_SIZE = 128`, ~2.5 KiB/key) + `porulleJobCoordinatorSql` SQLite DO option, `withDatabaseScope` automatic `pg.Pool` teardown, memoized `withTiming` proxy, webhook response body cancellation, and bounded customer reorder concurrency. ([#219](https://github.com/asyncdotengineering/porulle/issues/219))
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @porulle/core@0.91.0
+
 ## 0.90.0
 
 ### Patch Changes

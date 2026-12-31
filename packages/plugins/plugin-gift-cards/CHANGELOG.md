@@ -1,5 +1,12 @@
 # @porulle/plugin-giftcards
 
+## 0.91.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @porulle/core@0.91.0
+
 ## 0.90.0
 
 ### Patch Changes

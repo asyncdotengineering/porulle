@@ -1,5 +1,13 @@
 # @porulle/plugin-pos-restaurant
 
+## 0.91.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @porulle/core@0.91.0
+  - @porulle/plugin-pos@0.91.0
+
 ## 0.90.0
 
 ### Patch Changes
