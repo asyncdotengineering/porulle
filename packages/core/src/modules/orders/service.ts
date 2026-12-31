@@ -204,6 +204,10 @@ export class OrderService {
       }
     }
     const catalog = this.deps.services.catalog as {
+      repository?: {
+        findEntitiesByIds?(ids: string[], orgId: string, ctx?: TxContext): Promise<Array<{ id: string; status: string; isVisible: boolean }>>;
+        findVariantsWithOptionValueIdsByEntityIds?(ids: string[], ctx?: TxContext): Promise<Array<{ id: string; entityId: string }>>;
+      };
       getByIdForInternalUse(
         id: string,
         organizationId: string,
@@ -231,26 +235,71 @@ export class OrderService {
         ctx?: TxContext,
       ): Promise<{ ok: boolean; value?: { finalAmount: number } }>;
     };
+
+    const orgId = resolveOrgIdForCommerce(actor, this.deps.config);
+    const catalogRepo = catalog.repository;
+    let entityById: Map<string, { id: string; status: string; isVisible: boolean }> | undefined;
+    let variantsByEntityId: Map<string, Set<string>> | undefined;
+
+    if (catalogRepo?.findEntitiesByIds && catalogRepo?.findVariantsWithOptionValueIdsByEntityIds) {
+      const uniqueEntityIds = [...new Set(input.lineItems.map((i) => i.entityId))];
+      const entityIdsNeedingVariants = [...new Set(input.lineItems.filter((i) => i.variantId !== undefined).map((i) => i.entityId))];
+      const [entities, variantRows] = await Promise.all([
+        catalogRepo.findEntitiesByIds(uniqueEntityIds, orgId, ctx),
+        entityIdsNeedingVariants.length > 0
+          ? catalogRepo.findVariantsWithOptionValueIdsByEntityIds(entityIdsNeedingVariants, ctx)
+          : Promise.resolve([]),
+      ]);
+      entityById = new Map(entities.map((e) => [e.id, e]));
+      variantsByEntityId = new Map();
+      for (const v of variantRows) {
+        let set = variantsByEntityId.get(v.entityId);
+        if (!set) {
+          set = new Set();
+          variantsByEntityId.set(v.entityId, set);
+        }
+        set.add(v.id);
+      }
+    }
+
     const resolved: Array<
       CreateOrderInput["lineItems"][number] & { isCustomPrice: boolean }
     > = [];
     for (const item of input.lineItems) {
       // Org-integrity — the referenced entity must belong to this order's org.
-      // This is an internal invariant check, so it reads past the storefront
-      // visibility policy; unprivileged buyers are gated in the same branch.
-      const owned = await catalog.getByIdForInternalUse(
-        item.entityId,
-        resolveOrgIdForCommerce(actor, this.deps.config),
-        { includeVariants: item.variantId !== undefined },
-        ctx,
-      );
+      let entityStatus: string | undefined;
+      let entityVisible: boolean | undefined;
+      let hasVariant = false;
+
+      if (entityById && variantsByEntityId) {
+        const entity = entityById.get(item.entityId);
+        if (entity) {
+          entityStatus = entity.status;
+          entityVisible = entity.isVisible;
+          hasVariant = item.variantId === undefined || (variantsByEntityId.get(item.entityId)?.has(item.variantId) ?? false);
+        }
+      } else {
+        const owned = await catalog.getByIdForInternalUse(
+          item.entityId,
+          orgId,
+          { includeVariants: item.variantId !== undefined },
+          ctx,
+        );
+        if (owned.ok && owned.value) {
+          entityStatus = owned.value.status;
+          entityVisible = owned.value.isVisible;
+          hasVariant =
+            item.variantId === undefined ||
+            (owned.value.variants?.some((variant) => variant.id === item.variantId) ?? false);
+        }
+      }
+
       if (
-        !owned.ok ||
-        !owned.value ||
+        entityStatus === undefined ||
         !isCatalogEntityVisible(
           {
-            status: owned.value?.status ?? "draft",
-            isVisible: owned.value?.isVisible ?? false,
+            status: entityStatus,
+            isVisible: entityVisible ?? false,
           },
           actor,
         )
@@ -261,10 +310,7 @@ export class OrderService {
           ),
         );
       }
-      if (
-        item.variantId !== undefined &&
-        !owned.value?.variants?.some((variant) => variant.id === item.variantId)
-      ) {
+      if (item.variantId !== undefined && !hasVariant) {
         return Err(
           new CommerceValidationError(
             `Line item variant ${item.variantId} does not belong to entity ${item.entityId}.`,
