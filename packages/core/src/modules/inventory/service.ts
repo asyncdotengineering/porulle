@@ -317,6 +317,117 @@ export class InventoryService {
     });
   }
 
+  /**
+   * Reserves stock for many items in a single transaction, resolving the
+   * default warehouse once, locking rows in deterministic `(entityId, variantId)`
+   * order to prevent deadlocks, and writing all reservation movements in one
+   * multi-row insert.
+   */
+  async reserveMany(
+    inputs: ReadonlyArray<InventoryReserveInput>,
+    actor?: Actor | null,
+    ctx?: TxContext,
+  ): Promise<Result<void>> {
+    if (inputs.length === 0) return Ok(undefined);
+    for (const item of inputs) {
+      if (item.quantity <= 0) {
+        return Err(
+          new CommerceValidationError(
+            "Reservation quantity must be greater than zero.",
+          ),
+        );
+      }
+    }
+
+    const orgId = resolveOrgIdForCommerce(
+      actor ?? ctx?.actor ?? null,
+      this.deps.config,
+    );
+    const needsDefaultWarehouse = inputs.some((item) => !item.warehouseId);
+    const defaultWarehouseId = needsDefaultWarehouse
+      ? await this.pickWarehouse(actor, ctx, orgId)
+      : undefined;
+
+    // Sort deterministically to eliminate cross-checkout lock-ordering deadlocks
+    const ordered = [...inputs].sort((a, b) => {
+      const entityCmp = a.entityId.localeCompare(b.entityId);
+      if (entityCmp !== 0) return entityCmp;
+      return (a.variantId ?? "").localeCompare(b.variantId ?? "");
+    });
+
+    let failure: Result<never> | null = null;
+    try {
+      await this.withTransaction(ctx, async (tx) => {
+        const txCtx = ctx?.tx ? ctx : createTxContext(tx, { actor: actor ?? null });
+        const movements: Array<{
+          organizationId: string;
+          entityId: string;
+          warehouseId: string;
+          type: "reservation";
+          quantity: number;
+          performedBy: string;
+          referenceType: "order";
+          referenceId: string;
+          variantId?: string;
+        }> = [];
+        const changes: InventoryAvailabilityChange[] = [];
+
+        for (const item of ordered) {
+          const warehouseId = item.warehouseId ?? defaultWarehouseId!;
+          const variantId = item.variantId ?? null;
+          const performedBy = item.performedBy ?? actor?.userId ?? "system";
+
+          const reserveResult = await this.repo.reserveWithLock(
+            orgId,
+            item.entityId,
+            variantId,
+            warehouseId,
+            item.quantity,
+            txCtx,
+          );
+          if (!reserveResult.ok) {
+            failure = Err(
+              reserveResult.reason === INVENTORY_RECORD_NOT_FOUND_MESSAGE
+                ? new CommerceInventoryRecordNotFoundError()
+                : new CommerceValidationError(reserveResult.reason),
+            );
+            throw new ReserveManyRollback();
+          }
+
+          movements.push({
+            organizationId: orgId,
+            entityId: item.entityId,
+            warehouseId,
+            type: "reservation",
+            quantity: item.quantity,
+            performedBy,
+            referenceType: "order",
+            referenceId: item.orderId,
+            ...(item.variantId != null ? { variantId: item.variantId } : {}),
+          });
+          changes.push({
+            organizationId: orgId,
+            entityId: item.entityId,
+            variantId,
+            operation: "reserve",
+          });
+        }
+
+        await this.repo.createMovements(movements, txCtx);
+        for (const change of changes) {
+          await this.announceAvailabilityChange(change, actor ?? null, txCtx.tx);
+        }
+      });
+    } catch (err) {
+      if (err instanceof ReserveManyRollback && failure !== null) {
+        return failure;
+      }
+      throw err;
+    }
+
+    return Ok(undefined);
+  }
+
   async release(
     input: InventoryReleaseInput,
     actor?: Actor | null,
@@ -803,5 +914,12 @@ export class InventoryService {
       ctx,
     );
     return Ok(updated!);
+  }
+}
+
+class ReserveManyRollback extends Error {
+  constructor() {
+    super("reserveMany rollback");
+    this.name = "ReserveManyRollback";
   }
 }

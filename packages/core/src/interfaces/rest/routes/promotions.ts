@@ -1,5 +1,6 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
-import { rateLimiter } from "hono-rate-limiter";
+import { boundedRateLimiter } from "../../../runtime/bounded-rate-limiter.js";
+import { createClientIpResolver } from "../../../runtime/client-ip.js";
 import type { Kernel } from "../../../runtime/kernel.js";
 import { createPromotionRoute, updatePromotionRoute, validatePromotionRoute, deactivatePromotionRoute, listPromotionsRoute } from "../schemas/promotions.js";
 import type { PromotionStatusFilter } from "../../../modules/promotions/service.js";
@@ -11,16 +12,17 @@ export function promotionRoutes(kernel: Kernel) {
   const router = new OpenAPIHono<AppEnv>();
 
   // Rate limit promo code validation — prevents brute-force code enumeration
+  const getClientIp = createClientIpResolver(kernel.config);
+  const promoMaxKeys = kernel.config.rateLimits?.maxKeys;
+  const promoCreateStore = kernel.config.rateLimits?.createStore;
   router.use(
     "/validate",
-    rateLimiter({
+    boundedRateLimiter({
       windowMs: 60 * 1000,
       limit: 10,
-      keyGenerator: (c) => {
-        // Node.js Request has a socket property; Hono types it as unknown.
-        const socket = (c.req.raw as { socket?: { remoteAddress?: string } }).socket;
-        return socket?.remoteAddress ?? "unknown";
-      },
+      keyGenerator: getClientIp,
+      ...(promoMaxKeys !== undefined ? { maxKeys: promoMaxKeys } : {}),
+      ...(promoCreateStore ? { store: promoCreateStore() } : {}),
     }),
   );
 

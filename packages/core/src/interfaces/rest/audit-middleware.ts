@@ -82,12 +82,16 @@ export function auditMiddleware(kernel: Kernel): MiddlewareHandler {
     let entityId =
       (c.get("auditEntityId") as string | undefined) ?? path.match(UUID_RE)?.[0];
     if (!entityId) {
-      // Peek the response body (a clone — the original stream is untouched).
-      try {
-        const body = (await c.res.clone().json()) as { data?: { id?: unknown } };
-        if (typeof body?.data?.id === "string") entityId = body.data.id;
-      } catch {
-        // non-JSON / empty body — fall through to "n/a"
+      // Peek small JSON response bodies only (avoid cloning bulk import/export payloads).
+      const ct = c.res.headers.get("content-type");
+      const cl = Number(c.res.headers.get("content-length") ?? "0");
+      if (ct?.includes("json") && (!Number.isFinite(cl) || cl <= 64 * 1024)) {
+        try {
+          const body = (await c.res.clone().json()) as { data?: { id?: unknown } };
+          if (typeof body?.data?.id === "string") entityId = body.data.id;
+        } catch {
+          // non-JSON / empty body — fall through to "n/a"
+        }
       }
     }
     entityId ??= "n/a";

@@ -128,6 +128,10 @@ export const validateCartNotEmpty: BeforeHook<CheckoutData> = async ({
     >;
   };
   const catalogService = context.services.catalog as {
+    repository?: {
+      findEntitiesByIds?(ids: string[], orgId: string, ctx?: TxContext): Promise<Array<{ id: string; type: string; status: string; isVisible: boolean }>>;
+      findAttributesByEntityIds?(ids: string[], ctx?: TxContext): Promise<Array<{ entityId: string; title: string; locale: string }>>;
+    };
     getById(
       id: string,
       options: { includeAttributes?: boolean } | undefined,
@@ -184,16 +188,27 @@ export const validateCartNotEmpty: BeforeHook<CheckoutData> = async ({
     }
   }
 
-  // Enrich line items with entity title and type from catalog (in parallel)
-  data.lineItems = await Promise.all(
-    cart.value.lineItems.map(async (item) => {
-      const entity = await catalogService.getById(item.entityId, {
-        includeAttributes: true,
-      }, context.actor, context.tx as TxContext | undefined);
-      const title = entity.ok
-        ? (entity.value.attributes?.[0]?.title ?? item.entityId)
-        : item.entityId;
-      const entityType = entity.ok ? entity.value.type : "product";
+  // Enrich line items with entity title and type from catalog in 2 batched queries
+  // (falls back to per-item getById only for minimal test doubles without repository).
+  const repo = catalogService.repository;
+  if (repo?.findEntitiesByIds && repo?.findAttributesByEntityIds) {
+    const uniqueEntityIds = [...new Set(cart.value.lineItems.map((item) => item.entityId))];
+    const txCtx = context.tx as TxContext | undefined;
+    const [entities, attrs] = await Promise.all([
+      repo.findEntitiesByIds(uniqueEntityIds, actorOrgId, txCtx),
+      repo.findAttributesByEntityIds(uniqueEntityIds, txCtx),
+    ]);
+    const entityById = new Map(entities.map((e) => [e.id, e]));
+    const firstTitleByEntityId = new Map<string, string>();
+    for (const attr of attrs) {
+      if (!firstTitleByEntityId.has(attr.entityId)) {
+        firstTitleByEntityId.set(attr.entityId, attr.title);
+      }
+    }
+    data.lineItems = cart.value.lineItems.map((item) => {
+      const entity = entityById.get(item.entityId);
+      const title = firstTitleByEntityId.get(item.entityId) ?? item.entityId;
+      const entityType = entity?.type ?? "product";
       return {
         id: item.id,
         entityId: item.entityId,
@@ -201,11 +216,31 @@ export const validateCartNotEmpty: BeforeHook<CheckoutData> = async ({
         title,
         quantity: item.quantity,
         metadata: item.metadata ?? {},
-        // Use != null to exclude both null (DB value) and undefined
         ...(item.variantId != null ? { variantId: item.variantId } : {}),
       };
-    }),
-  );
+    });
+  } else {
+    data.lineItems = await Promise.all(
+      cart.value.lineItems.map(async (item) => {
+        const entity = await catalogService.getById(item.entityId, {
+          includeAttributes: true,
+        }, context.actor, context.tx as TxContext | undefined);
+        const title = entity.ok
+          ? (entity.value.attributes?.[0]?.title ?? item.entityId)
+          : item.entityId;
+        const entityType = entity.ok ? entity.value.type : "product";
+        return {
+          id: item.id,
+          entityId: item.entityId,
+          entityType,
+          title,
+          quantity: item.quantity,
+          metadata: item.metadata ?? {},
+          ...(item.variantId != null ? { variantId: item.variantId } : {}),
+        };
+      }),
+    );
+  }
 
   return data;
 };
@@ -269,6 +304,11 @@ export const checkInventoryAvailability: BeforeHook<CheckoutData> = async ({
   context,
 }) => {
   const inventory = context.services.inventory as {
+    getAvailableMany?(
+      items: Array<{ entityId: string; variantId?: string | null }>,
+      actor?: unknown,
+      ctx?: unknown,
+    ): Promise<{ ok: boolean; value?: Map<string, number> }>;
     getAvailable(
       entityId: string,
       variantId?: string,
@@ -276,6 +316,32 @@ export const checkInventoryAvailability: BeforeHook<CheckoutData> = async ({
       actor?: unknown,
     ): Promise<{ ok: boolean; value?: number }>;
   };
+
+  if (typeof inventory.getAvailableMany === "function") {
+    const res = await inventory.getAvailableMany(
+      data.lineItems.map((item) => ({
+        entityId: item.entityId,
+        variantId: item.variantId ?? null,
+      })),
+      context.actor,
+      context.tx,
+    );
+    const availableMap = res.ok ? res.value : undefined;
+    // Aggregate requested quantities per (entity, variant) pair so duplicate cart lines cannot oversell.
+    const requestedByPair = new Map<string, number>();
+    for (const item of data.lineItems) {
+      const key = `${item.entityId}:${item.variantId ?? ""}`;
+      const requested = (requestedByPair.get(key) ?? 0) + item.quantity;
+      requestedByPair.set(key, requested);
+      const avail = availableMap?.get(key) ?? 0;
+      if (!res.ok || avail < requested) {
+        throw new CommerceValidationError(
+          `Insufficient stock for ${item.title ?? item.entityId}. Available: ${avail}, requested: ${requested}.`,
+        );
+      }
+    }
+    return data;
+  }
 
   for (const item of data.lineItems) {
     const available = await inventory.getAvailable(

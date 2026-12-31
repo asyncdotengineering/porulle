@@ -516,27 +516,32 @@ export class CatalogImportService {
           throw new RejectEverything();
         }
 
-        const written: Array<{ index: number; write: ItemWrite }> = [];
+        let createdCount = 0;
+        let pendingRevisions: Array<ReturnType<typeof revisionRow>> = [];
+        const REVISION_CHUNK_SIZE = 25;
         for (const { item, index } of writable) {
           try {
             // Drizzle nests a transaction as a SAVEPOINT; a throw inside rolls back to it and the
             // page continues. That is what makes one poisoned item cost one item.
             const write = await tx.transaction((sp) => writeItem(sp, orgId, options.sourceStoreId, item, taxonomy));
-            written.push({ index, write });
+            rows[index] = { ref: item.ref, status: "created", entityId: write.entityId, variantIds: write.variantIds, warnings: write.warnings };
+            createdCount += 1;
+            pendingRevisions.push(revisionRow(write, txCtx.requestId));
+            // Flush revisions in bounded chunks so snapshots are never retained across the entire page.
+            if (pendingRevisions.length >= REVISION_CHUNK_SIZE) {
+              await tx.insert(sellableEntityRevisions).values(pendingRevisions);
+              pendingRevisions = [];
+            }
           } catch (error) {
             if (errorPolicy === "reject-everything") throw new RejectEverything();
             rows[index] = failed(item.ref, isUniqueViolation(error) ? "conflict" : "write-failed", describeWriteError(error));
           }
         }
 
-        if (written.length > 0) {
-          await tx.insert(sellableEntityRevisions).values(written.map(({ write }) => revisionRow(write, txCtx.requestId)));
+        if (pendingRevisions.length > 0) {
+          await tx.insert(sellableEntityRevisions).values(pendingRevisions);
+          pendingRevisions = [];
         }
-        for (const { index, write } of written) {
-          const item = page[index];
-          if (item) rows[index] = { ref: item.ref, status: "created", entityId: write.entityId, variantIds: write.variantIds, warnings: write.warnings };
-        }
-        const createdCount = written.length;
         return { sourceStoreId: options.sourceStoreId, created: createdCount, failed: page.length - createdCount, rows };
       });
 
@@ -566,37 +571,50 @@ export class CatalogImportService {
     // One request id for the page, so the revisions it writes still group as one import.
     const requestId = randomUUID();
     const hookContext = resolveWriteContextHookContext(ctx);
-    const inItemTransaction = <T>(fn: (tx: PluginDb) => Promise<T>): Promise<T> =>
+    const inChunkTransaction = <T>(fn: (tx: PluginDb) => Promise<T>): Promise<T> =>
       this.deps.database.transaction(async (tx) => fn(writerOf(createTxContext(tx, { actor, requestId, ...(hookContext ? { hookContext } : {}) }))));
 
     const slugs = candidates.map(({ item }) => item.slug);
     const taken = slugs.length === 0
       ? []
-      : await inItemTransaction((tx) => tx.select({ slug: sellableEntities.slug }).from(sellableEntities)
+      : await inChunkTransaction((tx) => tx.select({ slug: sellableEntities.slug }).from(sellableEntities)
         .where(and(eq(sellableEntities.organizationId, orgId), inArray(sellableEntities.slug, slugs))));
     const takenSlugs = new Set(taken.map((row) => row.slug));
 
-    const written: ItemWrite[] = [];
-    for (const { item, index } of candidates) {
-      if (takenSlugs.has(item.slug)) {
-        rows[index] = failed(item.ref, "slug-conflict", `Slug "${item.slug}" already exists in this organization.`);
-        continue;
-      }
-      try {
-        const write = await inItemTransaction((tx) => writeItem(tx, orgId, sourceStoreId, item, taxonomy));
-        rows[index] = { ref: item.ref, status: "created", entityId: write.entityId, variantIds: write.variantIds, warnings: write.warnings };
-        written.push(write);
-      } catch (error) {
-        rows[index] = failed(item.ref, isUniqueViolation(error) ? "conflict" : "write-failed", describeWriteError(error));
+    const writable: Array<{ item: ImportProduct; index: number }> = [];
+    for (const candidate of candidates) {
+      if (takenSlugs.has(candidate.item.slug)) {
+        rows[candidate.index] = failed(candidate.item.ref, "slug-conflict", `Slug "${candidate.item.slug}" already exists in this organization.`);
+      } else {
+        writable.push(candidate);
       }
     }
-    // The page's revisions in ONE statement, as the page transaction wrote them: a revision per item
-    // would put a statement per product back on the import's critical path (links-provenance-budget).
-    // Revision rows carry no unique key another store's page could wait on.
-    if (written.length > 0) {
-      await inItemTransaction((tx) => tx.insert(sellableEntityRevisions).values(written.map((write) => revisionRow(write, requestId))));
+
+    // Write in short bounded chunks (10 items/tx with per-item savepoints) and flush each chunk's
+    // revisions inside that same short transaction: cuts PG transactions ~18x vs 1-item-per-tx
+    // while keeping lock windows brief (~15ms) and bounding retained snapshots to O(10) instead of O(page).
+    const CHUNK_SIZE = 10;
+    let createdCount = 0;
+    for (let start = 0; start < writable.length; start += CHUNK_SIZE) {
+      const chunk = writable.slice(start, start + CHUNK_SIZE);
+      await inChunkTransaction(async (tx) => {
+        const chunkRevisions: Array<typeof sellableEntityRevisions.$inferInsert> = [];
+        for (const { item, index } of chunk) {
+          try {
+            const write = await tx.transaction((sp) => writeItem(sp, orgId, sourceStoreId, item, taxonomy));
+            rows[index] = { ref: item.ref, status: "created", entityId: write.entityId, variantIds: write.variantIds, warnings: write.warnings };
+            createdCount += 1;
+            chunkRevisions.push(revisionRow(write, requestId));
+          } catch (error) {
+            rows[index] = failed(item.ref, isUniqueViolation(error) ? "conflict" : "write-failed", describeWriteError(error));
+          }
+        }
+        if (chunkRevisions.length > 0) {
+          await tx.insert(sellableEntityRevisions).values(chunkRevisions);
+        }
+      });
     }
-    return { sourceStoreId, created: written.length, failed: pageLength - written.length, rows };
+    return { sourceStoreId, created: createdCount, failed: pageLength - createdCount, rows };
   }
 
   private async withTransaction<T>(

@@ -7,6 +7,16 @@ import { CommerceValidationError } from "../kernel/errors.js";
 // without creating circular imports.
 
 interface InventoryServiceLike {
+  reserveMany?(
+    inputs: ReadonlyArray<{
+      entityId: string;
+      variantId?: string;
+      quantity: number;
+      orderId: string;
+      performedBy: string;
+    }>,
+    actor?: unknown,
+  ): Promise<{ ok: boolean; error?: { message: string } }>;
   reserve(input: {
     entityId: string;
     variantId?: string;
@@ -76,8 +86,35 @@ export const reserveInventoryStep: Step<
 
   async run(data, ctx) {
     const inventory = ctx.hook.services.inventory as InventoryServiceLike;
-    const reservations: InventoryReservation[] = [];
     const performedBy = ctx.hook.actor?.userId ?? "system";
+
+    if (typeof inventory.reserveMany === "function") {
+      const inputs = data.lineItems.map((item) => ({
+        entityId: item.entityId,
+        ...(item.variantId != null ? { variantId: item.variantId } : {}),
+        quantity: item.quantity,
+        orderId: data.checkoutId,
+        performedBy,
+      }));
+      const result = await inventory.reserveMany(inputs, ctx.hook.actor);
+      if (!result.ok) {
+        return Err(
+          new CommerceValidationError(
+            `Inventory reservation failed: ${result.error?.message ?? "unknown"}`,
+          ),
+        );
+      }
+      return Ok(
+        data.lineItems.map((item) => ({
+          entityId: item.entityId,
+          variantId: item.variantId,
+          quantity: item.quantity,
+          orderId: data.checkoutId,
+        })),
+      );
+    }
+
+    const reservations: InventoryReservation[] = [];
 
     for (const item of data.lineItems) {
       const result = await inventory.reserve(

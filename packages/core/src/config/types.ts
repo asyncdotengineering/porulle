@@ -576,6 +576,10 @@ export interface CommerceConfig {
     checkout?: number;
     /** Attempts per 15 minutes for sign-in per email. Default: 10. */
     signInPerEmail?: number;
+    /** Maximum distinct keys retained per in-memory rate-limiter bucket. Default: 2048. */
+    maxKeys?: number;
+    /** Optional custom store factory (e.g. Redis / Cloudflare KV / Workers Rate Limiting). */
+    createStore?: () => import("../runtime/bounded-rate-limiter.js").RateLimitStore;
   };
   /**
    * Security header hooks.

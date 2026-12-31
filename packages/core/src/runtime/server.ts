@@ -4,7 +4,7 @@ import { cors } from "hono/cors";
 import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
 import { compileUploadPathMatcher, streamingBodyLimit } from "./streaming-body-limit.js";
-import { rateLimiter } from "hono-rate-limiter";
+import { boundedRateLimiter } from "./bounded-rate-limiter.js";
 import { createHash } from "node:crypto";
 import { createClientIpResolver } from "./client-ip.js";
 import type { Actor } from "../auth/types.js";
@@ -156,12 +156,13 @@ export async function createServer(config: CommerceConfig) {
     await next();
 
     // Sanitize ZodError responses in production.
-    // @hono/zod-openapi returns { success: false, error: { name: "ZodError" } }
-    // which leaks schema details. The library does not respect defaultHook for
-    // this format, so we intercept at the response level.
-    if (isProdEnv && c.res.status >= 400 && c.res.status < 500) {
+    // @hono/zod-openapi emits raw `{ success: false, error: { name: "ZodError" } }`
+    // with status 400 when defaultHook is bypassed. Restrict inspection to small
+    // 400 JSON responses so 401/403/404/409/422/429 and large bodies never clone.
+    if (isProdEnv && c.res.status === 400) {
       const ct = c.res.headers.get("content-type");
-      if (ct?.includes("json")) {
+      const cl = Number(c.res.headers.get("content-length") ?? "0");
+      if (ct?.includes("json") && (!Number.isFinite(cl) || cl <= 64 * 1024)) {
         try {
           const body = await c.res.clone().json() as { error?: { name?: string } };
           if (body.error?.name === "ZodError") {
@@ -272,18 +273,26 @@ export async function createServer(config: CommerceConfig) {
   const signInEmailRateKeyCache = new WeakMap<Request, string>();
   const getClientIp = createClientIpResolver(config);
   const keyGenerator = getClientIp;
+  const maxKeys = config.rateLimits?.maxKeys;
+  const makeStore = config.rateLimits?.createStore;
+  const rateLimitStoreOpts = () => ({
+    ...(maxKeys !== undefined ? { maxKeys } : {}),
+    ...(makeStore ? { store: makeStore() } : {}),
+  });
 
-  app.use("/api/auth/get-session", rateLimiter({
+  app.use("/api/auth/get-session", boundedRateLimiter({
     windowMs: 60 * 1000,
     limit: config.rateLimits?.session ?? 120,
     keyGenerator,
+    ...rateLimitStoreOpts(),
   }));
 
-  app.use("/api/auth/*", rateLimiter({
+  app.use("/api/auth/*", boundedRateLimiter({
     windowMs: 60 * 1000,
     limit: config.rateLimits?.auth ?? 10,
     keyGenerator,
     skip: (c) => c.req.path === "/api/auth/get-session",
+    ...rateLimitStoreOpts(),
   }));
 
   app.use("/api/auth/sign-in/email", async (c, next) => {
@@ -302,23 +311,26 @@ export async function createServer(config: CommerceConfig) {
     await next();
   });
 
-  app.use("/api/auth/sign-in/email", rateLimiter({
+  app.use("/api/auth/sign-in/email", boundedRateLimiter({
     windowMs: 15 * 60 * 1000,
     limit: config.rateLimits?.signInPerEmail ?? 10,
     keyGenerator: (c) =>
       signInEmailRateKeyCache.get(c.req.raw) ?? "signin-email:unknown",
+    ...rateLimitStoreOpts(),
   }));
 
-  app.use("/api/checkout", rateLimiter({
+  app.use("/api/checkout", boundedRateLimiter({
     windowMs: 60 * 1000,
     limit: config.rateLimits?.checkout ?? 5,
     keyGenerator,
+    ...rateLimitStoreOpts(),
   }));
 
-  app.use("/api/*", rateLimiter({
+  app.use("/api/*", boundedRateLimiter({
     windowMs: 60 * 1000,
     limit: config.rateLimits?.api ?? 100,
     keyGenerator,
+    ...rateLimitStoreOpts(),
   }));
 
   app.use("*", async (c, next) => {

@@ -207,6 +207,12 @@ export type { StorageAdapter } from "./modules/media/adapter.js";
 export { noopStorageAdapter } from "./modules/media/noop-adapter.js";
 export { getStreamLength, tagStreamLength } from "./modules/media/stream-length.js";
 export { BodyLimitExceededError } from "./runtime/streaming-body-limit.js";
+export {
+  BoundedRateLimitStore,
+  boundedRateLimiter,
+  type RateLimitClientRecord,
+  type RateLimitStore,
+} from "./runtime/bounded-rate-limiter.js";
 export type {
   SearchAdapter,
   SearchDocument,
