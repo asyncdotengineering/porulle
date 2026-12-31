@@ -3,7 +3,7 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import { cors } from "hono/cors";
 import { csrf } from "hono/csrf";
 import { HTTPException } from "hono/http-exception";
-import { bodyLimit } from "hono/body-limit";
+import { compileUploadPathMatcher, streamingBodyLimit } from "./streaming-body-limit.js";
 import { rateLimiter } from "hono-rate-limiter";
 import { createHash } from "node:crypto";
 import { createClientIpResolver } from "./client-ip.js";
@@ -237,28 +237,31 @@ export async function createServer(config: CommerceConfig) {
     return next();
   });
 
-  // ─── Body Size Limit (F6) ──────────────────────────────────────────
+  // ─── Body Size Limit (F6 — zero-buffering streaming guard) ──────────
   // Media uploads (phone photos are 3–8MB) get their own larger limit and are
   // exempt from the global 1MB limit. Everything else stays at 1MB.
-  // Host routes that take photos (a shopper's evidence of a damaged item) join the media upload path
-  // by EXACT path, so a route merely sharing a prefix keeps the 1MB limit.
+  // streamingBodyLimit checks Content-Length immediately with 0 bytes allocated
+  // and otherwise wraps request.body lazily so unauthenticated requests are
+  // rejected 401 before a single byte is buffered, and streaming uploads never
+  // pay a double-buffering copy.
   const mediaMaxUploadSize = config.media?.maxUploadSize ?? 10 * 1024 * 1024;
-  const mediaUploadPaths = new Set(["/api/media/upload", ...(config.media?.uploadPaths ?? [])]);
-  const mediaBodyLimit = bodyLimit({
+  const isMediaUploadPath = compileUploadPathMatcher([
+    "/api/media/upload",
+    ...(config.media?.uploadPaths ?? []),
+  ]);
+  const mediaBodyLimit = streamingBodyLimit({
     maxSize: mediaMaxUploadSize,
-    onError: (c) => c.json({
-      error: { code: "FILE_TOO_LARGE", message: `Upload exceeds the ${mediaMaxUploadSize}-byte limit.` },
-    }, 413),
+    code: "FILE_TOO_LARGE",
+    message: `Upload exceeds the ${mediaMaxUploadSize}-byte limit.`,
   });
 
-  const globalBodyLimit = bodyLimit({
-    maxSize: 1024 * 1024,  // 1 MB default
-    onError: (c) => c.json({
-      error: { code: "PAYLOAD_TOO_LARGE", message: "Request body exceeds 1MB limit." },
-    }, 413),
+  const globalBodyLimit = streamingBodyLimit({
+    maxSize: 1024 * 1024, // 1 MB default
+    code: "PAYLOAD_TOO_LARGE",
+    message: "Request body exceeds 1MB limit.",
   });
   app.use("*", (c, next) =>
-    mediaUploadPaths.has(c.req.path) ? mediaBodyLimit(c, next) : globalBodyLimit(c, next),
+    isMediaUploadPath(c.req.path) ? mediaBodyLimit(c, next) : globalBodyLimit(c, next),
   );
 
   // ─── Rate Limiting (F1) ──────────────────────────────────────────────

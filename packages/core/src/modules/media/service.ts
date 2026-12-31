@@ -3,6 +3,8 @@ import { assertPermission } from "../../auth/permissions.js";
 import type { Actor } from "../../auth/types.js";
 import type { CommerceConfig } from "../../config/types.js";
 import type { StorageAdapter, StoredFile } from "./adapter.js";
+import { tagStreamLength } from "./stream-length.js";
+import { BodyLimitExceededError } from "../../runtime/streaming-body-limit.js";
 import { Err, Ok, type Result } from "../../kernel/result.js";
 import {
   CommerceConflictError,
@@ -21,7 +23,9 @@ import { isUniqueViolation } from "../../kernel/database/unique-violation.js";
 export interface UploadMediaInput {
   filename: string;
   contentType: string;
-  data: ArrayBuffer;
+  data: ArrayBuffer | ReadableStream<Uint8Array>;
+  sizeBytes?: number;
+  maxBytes?: number;
   alt?: string;
   metadata?: Record<string, unknown>;
   origin?: MediaAssetOrigin;
@@ -102,6 +106,75 @@ export function detectMimeFromBuffer(buffer: Uint8Array): string | null {
   return null;
 }
 
+async function readStreamHead(
+  stream: ReadableStream<Uint8Array>,
+  headLimit: number,
+): Promise<{
+  head: Uint8Array;
+  rest: ReadableStream<Uint8Array>;
+  byteCount: () => number;
+}> {
+  const reader = stream.getReader();
+  const initialChunks: Uint8Array[] = [];
+  let headBytes = 0;
+  let eof = false;
+
+  while (headBytes < headLimit) {
+    const step = await reader.read();
+    if (step.done) {
+      eof = true;
+      break;
+    }
+    if (step.value && step.value.byteLength > 0) {
+      initialChunks.push(step.value);
+      headBytes += step.value.byteLength;
+    }
+  }
+
+  const head = new Uint8Array(Math.min(headBytes, headLimit));
+  let copied = 0;
+  for (const chunk of initialChunks) {
+    if (copied >= head.length) break;
+    const take = Math.min(chunk.byteLength, head.length - copied);
+    head.set(chunk.subarray(0, take), copied);
+    copied += take;
+  }
+
+  let totalEmitted = 0;
+  let chunkIndex = 0;
+  const rest = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (chunkIndex < initialChunks.length) {
+        const chunk = initialChunks[chunkIndex]!;
+        initialChunks[chunkIndex] = undefined as unknown as Uint8Array;
+        chunkIndex += 1;
+        totalEmitted += chunk.byteLength;
+        controller.enqueue(chunk);
+        return;
+      }
+      if (eof) {
+        controller.close();
+        return;
+      }
+      const step = await reader.read();
+      if (step.done) {
+        eof = true;
+        controller.close();
+        return;
+      }
+      if (step.value && step.value.byteLength > 0) {
+        totalEmitted += step.value.byteLength;
+        controller.enqueue(step.value);
+      }
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => undefined);
+    },
+  });
+
+  return { head, rest, byteCount: () => totalEmitted };
+}
+
 export class MediaService {
   private readonly repo: MediaRepository;
   private readonly catalogRepo: CatalogRepository;
@@ -133,51 +206,158 @@ export class MediaService {
     }
 
     const orgId = resolveOrgIdForCommerce(actor ?? ctx?.actor ?? null, this.deps.config);
-    const bytes = new Uint8Array(input.data);
-    const detectedMime = detectMimeFromBuffer(bytes);
     const allowSvg = this.deps.config.media?.allowSvg === true;
     const allowedMimeTypes = this.deps.config.media?.allowedMimeTypes ?? DEFAULT_ALLOWED_MIME_TYPES;
-    if (isSvgOrXml(bytes) && !allowSvg) {
-      return Err(new CommerceValidationError("SVG uploads are disabled."));
-    }
-    if (detectedMime && input.contentType !== detectedMime) {
-      return Err(
-        new CommerceValidationError(
-          `Content type mismatch — declared ${input.contentType}, detected ${detectedMime}.`,
-        ),
-      );
-    }
-    const effectiveMime = detectedMime ?? input.contentType;
-    if (!allowedMimeTypes.includes(effectiveMime)) {
-      return Err(
-        new CommerceValidationError(`Unsupported content type: ${effectiveMime}.`),
-      );
-    }
+
+    const validateHead = (head: Uint8Array): Result<string> => {
+      if (isSvgOrXml(head) && !allowSvg) {
+        return Err(new CommerceValidationError("SVG uploads are disabled."));
+      }
+      const detectedMime = detectMimeFromBuffer(head);
+      if (detectedMime && input.contentType !== detectedMime) {
+        return Err(
+          new CommerceValidationError(
+            `Content type mismatch — declared ${input.contentType}, detected ${detectedMime}.`,
+          ),
+        );
+      }
+      const effectiveMime = detectedMime ?? input.contentType;
+      if (!allowedMimeTypes.includes(effectiveMime)) {
+        return Err(
+          new CommerceValidationError(`Unsupported content type: ${effectiveMime}.`),
+        );
+      }
+      return Ok(effectiveMime);
+    };
 
     const id = crypto.randomUUID();
     const key = `${new Date().getFullYear()}/${id}-${input.filename}`;
+
+    let effectiveMime: string;
+    let payload: ArrayBuffer | ReadableStream<Uint8Array>;
+    let countedSize: (() => number) | undefined;
+    let knownSize: number | undefined;
+
+    if (input.data instanceof ArrayBuffer) {
+      if (input.maxBytes !== undefined && input.data.byteLength > input.maxBytes) {
+        return Err(
+          new BodyLimitExceededError(
+            "FILE_TOO_LARGE",
+            input.maxBytes,
+            `Upload exceeds the ${input.maxBytes}-byte limit.`,
+          ) as unknown as ReturnType<typeof toCommerceError>,
+        );
+      }
+      const checked = validateHead(new Uint8Array(input.data, 0, Math.min(256, input.data.byteLength)));
+      if (!checked.ok) return checked;
+      effectiveMime = checked.value;
+      payload = input.data;
+      knownSize = input.data.byteLength;
+    } else {
+      if (input.maxBytes !== undefined && input.sizeBytes !== undefined && input.sizeBytes > input.maxBytes) {
+        await input.data.cancel().catch(() => undefined);
+        return Err(
+          new BodyLimitExceededError(
+            "FILE_TOO_LARGE",
+            input.maxBytes,
+            `Upload exceeds the ${input.maxBytes}-byte limit.`,
+          ) as unknown as ReturnType<typeof toCommerceError>,
+        );
+      }
+      let headRead: Awaited<ReturnType<typeof readStreamHead>>;
+      try {
+        headRead = await readStreamHead(input.data, 256);
+      } catch (err) {
+        if (err instanceof BodyLimitExceededError) {
+          return Err(err as unknown as ReturnType<typeof toCommerceError>);
+        }
+        throw err;
+      }
+      const checked = validateHead(headRead.head);
+      if (!checked.ok) {
+        await headRead.rest.cancel().catch(() => undefined);
+        return checked;
+      }
+      effectiveMime = checked.value;
+      let streamToUpload = headRead.rest;
+      if (input.maxBytes !== undefined) {
+        const limit = input.maxBytes;
+        const innerReader = streamToUpload.getReader();
+        let seen = 0;
+        streamToUpload = new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            const step = await innerReader.read();
+            if (step.done) {
+              controller.close();
+              return;
+            }
+            seen += step.value.byteLength;
+            if (seen > limit) {
+              await innerReader.cancel().catch(() => undefined);
+              controller.error(
+                new BodyLimitExceededError(
+                  "FILE_TOO_LARGE",
+                  limit,
+                  `Upload exceeds the ${limit}-byte limit.`,
+                ),
+              );
+              return;
+            }
+            controller.enqueue(step.value);
+          },
+          async cancel(reason) {
+            await innerReader.cancel(reason).catch(() => undefined);
+          },
+        });
+      }
+      if (input.sizeBytes !== undefined && input.sizeBytes > 0) {
+        tagStreamLength(streamToUpload, input.sizeBytes);
+      }
+      payload = streamToUpload;
+      countedSize = headRead.byteCount;
+      knownSize = input.sizeBytes;
+    }
+
     const uploaded = await this.deps.storage.upload(
       key,
-      input.data,
+      payload,
       effectiveMime,
     );
-    if (!uploaded.ok) return uploaded as Result<never>;
+    if (!uploaded.ok) {
+      if (
+        uploaded.error.message.includes("Upload exceeds the") ||
+        uploaded.error.code === "FILE_TOO_LARGE"
+      ) {
+        return Err({
+          code: "FILE_TOO_LARGE",
+          message: uploaded.error.message,
+        });
+      }
+      return uploaded as Result<never>;
+    }
 
-    await this.repo.createAsset(
-      {
-        organizationId: orgId,
-        id,
-        storageKey: key,
-        filename: input.filename,
-        contentType: effectiveMime,
-        size: input.data.byteLength,
-        metadata: input.metadata ?? {},
-        origin: input.origin ?? "merchant",
-        uploadedAt: new Date(),
-        ...(input.alt !== undefined ? { alt: input.alt } : {}),
-      },
-      ctx,
-    );
+    const finalSize = uploaded.value.size ?? countedSize?.() ?? knownSize ?? 0;
+
+    try {
+      await this.repo.createAsset(
+        {
+          organizationId: orgId,
+          id,
+          storageKey: key,
+          filename: input.filename,
+          contentType: effectiveMime,
+          size: finalSize,
+          metadata: input.metadata ?? {},
+          origin: input.origin ?? "merchant",
+          uploadedAt: new Date(),
+          ...(input.alt !== undefined ? { alt: input.alt } : {}),
+        },
+        ctx,
+      );
+    } catch (err) {
+      await this.deps.storage.delete(key).catch(() => undefined);
+      throw err;
+    }
 
     const url = await this.deps.storage.getUrl(key);
     if (!url.ok) return url as Result<never>;

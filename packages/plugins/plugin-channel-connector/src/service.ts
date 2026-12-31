@@ -2758,29 +2758,20 @@ export class ChannelConnectorService {
         if (pending) return { ...(await pending), imageWarnings: [], imported: 0, imageChanged: false };
       }
       const uploadPromise = (async (): Promise<ResolvedImage> => {
-        let response: Response;
-        try {
-          response = await fetch(image.url);
-        } catch (error) {
+        const fetched = await fetchBounded(image.url, HERO_IMAGE_BYTE_CAP);
+        if (!fetched.ok) {
           return {
-            imageWarnings: [`Skipped image "${image.externalId ?? image.url}": ${error instanceof Error ? error.message : "download failed"}.`],
+            imageWarnings: [`Skipped image "${image.externalId ?? image.url}": ${fetched.detail}.`],
             imported: 0,
             imageChanged: false,
           };
         }
-        if (!response.ok) {
-          return {
-            imageWarnings: [`Skipped image "${image.externalId ?? image.url}": download returned ${response.status}.`],
-            imported: 0,
-            imageChanged: false,
-          };
-        }
-        const contentType = response.headers.get("content-type")?.split(";", 1)[0] ?? "image/jpeg";
+        const contentType = fetched.contentType;
         const extension = contentType.split("/", 2)[1] ?? "jpg";
         const uploaded = await this.media.upload({
           filename: `${image.externalId ?? urlHash}.${extension}`,
           contentType,
-          data: await response.arrayBuffer(),
+          data: fetched.bytes.buffer,
           ...(image.alt !== undefined ? { alt: image.alt } : {}),
           metadata: {
             channelImageUrlHash: urlHash,
