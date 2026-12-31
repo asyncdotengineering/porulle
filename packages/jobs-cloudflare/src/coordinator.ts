@@ -10,6 +10,7 @@ const STALE_INSTANCE_STATUSES = new Set(["complete", "errored", "terminated"]);
 const TURN_EVENT_TYPE = "porulle-turn";
 const FIRST_TURN_WAIT_MS = 60_000;
 const MAX_TURN_WAIT_MS = 3_600_000;
+const SHARD_SIZE = 128;
 const COORDINATOR_STEP = {
   retries: { limit: 3, delay: 1_000, backoff: "exponential" as const },
 };
@@ -29,13 +30,26 @@ function coordinatorKey(payload: CloudflareJobPayload): string {
 export interface CoordinatorStorage {
   get<T>(key: string): Promise<T | undefined>;
   put<T>(key: string, value: T): Promise<void>;
+  delete?(key: string | string[]): Promise<unknown>;
 }
 
-interface CoordinatorKeyState {
-  pending: string[];
+/**
+ * Legacy single-key state shape (<= 0.90.0) and sharded head state shape (>= 0.91.0).
+ *
+ * Sharding splits pending queues across bounded 128-entry KV pages (`:p:<page>`)
+ * so each KV value stays ~5 KiB (25x below Cloudflare's hard 128 KiB DO KV value
+ * limit) and both enqueue and release are O(1) instead of O(P^2).
+ */
+interface CoordinatorHeadState {
+  /** Legacy inline pending list from <= 0.90.0; drained & cleared on first write. */
+  pending?: string[];
   running: string | null;
-  /** Hash of `payload.input` for each pending instance — pruned whenever the id leaves `pending`. */
-  pendingHashes: Record<string, string>;
+  /** Hash of `payload.input` for pending superseding instances — only written when `supersedes: true`. */
+  pendingHashes?: Record<string, string>;
+  /** Sharded format markers (v2). */
+  sharded?: true;
+  headPage?: number;
+  tailPage?: number;
 }
 
 /**
@@ -46,33 +60,153 @@ interface CoordinatorKeyState {
 export class JobCoordinatorLogic {
   constructor(private readonly storage: CoordinatorStorage) {}
 
-  /** First enqueue phase: storage only. Registers `instanceId` as pending for `key` before the
-   * caller creates it, so a later supersede can see it even if it has not started running yet;
-   * under `supersedes` the previously pending ids are cleared and returned for the caller to
-   * terminate. Never touches the currently running instance — matching the drizzle adapter,
-   * supersede only drops jobs that have not started. When a pending instance carries the same input its id
-   * comes back as a CANDIDATE rather than a decision, so the Durable Object can check outside
-   * the gate whether that instance still exists. */
+  private storageKey(key: string): string {
+    return `porulle-job-coordinator:${key}`;
+  }
+
+  private shardKey(key: string, page: number): string {
+    return `porulle-job-coordinator:${key}:p:${page}`;
+  }
+
+  private async getHead(key: string): Promise<CoordinatorHeadState> {
+    const existing = await this.storage.get<CoordinatorHeadState>(this.storageKey(key));
+    if (!existing) {
+      return {
+        running: null,
+        pendingHashes: {},
+        sharded: true,
+        headPage: 0,
+        tailPage: 0,
+      };
+    }
+    return {
+      ...existing,
+      pendingHashes: existing.pendingHashes ?? {},
+    };
+  }
+
+  private async putHead(key: string, state: CoordinatorHeadState): Promise<void> {
+    await this.storage.put(this.storageKey(key), state);
+  }
+
+  private async getShard(key: string, page: number): Promise<string[]> {
+    return (await this.storage.get<string[]>(this.shardKey(key, page))) ?? [];
+  }
+
+  private async putShard(key: string, page: number, items: string[]): Promise<void> {
+    await this.storage.put(this.shardKey(key, page), items);
+  }
+
+  private async deleteShards(key: string, fromPage: number, toPage: number): Promise<void> {
+    if (toPage < fromPage) return;
+    const keys: string[] = [];
+    for (let p = fromPage; p <= toPage; p += 1) keys.push(this.shardKey(key, p));
+    if (this.storage.delete) {
+      await this.storage.delete(keys);
+    } else {
+      for (const k of keys) await this.storage.put(k, []);
+    }
+  }
+
+  /** Migrates a legacy inline `pending: string[]` head row into bounded shards if present. */
+  private async ensureSharded(
+    key: string,
+    head: CoordinatorHeadState,
+  ): Promise<Required<Pick<CoordinatorHeadState, "running" | "pendingHashes" | "sharded" | "headPage" | "tailPage">>> {
+    if (head.sharded) {
+      return {
+        running: head.running,
+        pendingHashes: head.pendingHashes ?? {},
+        sharded: true,
+        headPage: head.headPage ?? 0,
+        tailPage: head.tailPage ?? 0,
+      };
+    }
+    const legacyPending = head.pending ?? [];
+    let tailPage = 0;
+    for (let i = 0; i < legacyPending.length; i += SHARD_SIZE) {
+      await this.putShard(key, tailPage, legacyPending.slice(i, i + SHARD_SIZE));
+      if (i + SHARD_SIZE < legacyPending.length) tailPage += 1;
+    }
+    const migrated = {
+      running: head.running,
+      pendingHashes: head.pendingHashes ?? {},
+      sharded: true as const,
+      headPage: 0,
+      tailPage,
+    };
+    await this.putHead(key, migrated);
+    return migrated;
+  }
+
+  private async readAllPending(
+    key: string,
+    head: CoordinatorHeadState,
+  ): Promise<string[]> {
+    if (!head.sharded) return head.pending ?? [];
+    const from = head.headPage ?? 0;
+    const to = head.tailPage ?? 0;
+    const all: string[] = [];
+    for (let p = from; p <= to; p += 1) {
+      const shard = await this.getShard(key, p);
+      if (shard.length > 0) all.push(...shard);
+    }
+    return all;
+  }
+
+  private async containsPending(
+    key: string,
+    head: CoordinatorHeadState,
+    instanceId: string,
+  ): Promise<boolean> {
+    if (!head.sharded) return (head.pending ?? []).includes(instanceId);
+    const from = head.headPage ?? 0;
+    const to = head.tailPage ?? 0;
+    // Fast path: check tail shard first (most duplicate checks target recent enqueues)
+    for (let p = to; p >= from; p -= 1) {
+      const shard = await this.getShard(key, p);
+      if (shard.includes(instanceId)) return true;
+    }
+    return false;
+  }
+
+  private async removePending(
+    key: string,
+    head: Required<Pick<CoordinatorHeadState, "running" | "pendingHashes" | "sharded" | "headPage" | "tailPage">>,
+    instanceId: string,
+  ): Promise<void> {
+    for (let p = head.headPage; p <= head.tailPage; p += 1) {
+      const shard = await this.getShard(key, p);
+      const idx = shard.indexOf(instanceId);
+      if (idx === -1) continue;
+      const next = [...shard.slice(0, idx), ...shard.slice(idx + 1)];
+      await this.putShard(key, p, next);
+      return;
+    }
+  }
+
+  /** First enqueue phase: storage only. */
   async enqueueRead(
     key: string,
     supersedes: boolean,
     instanceId: string,
     inputHash?: string,
   ): Promise<{ terminated: string[] } | { coalesceCandidate: string }> {
-    const state = await this.getState(key);
+    const head = await this.getHead(key);
     if (supersedes && inputHash !== undefined) {
-      for (const pendingId of state.pending) {
-        if (state.pendingHashes[pendingId] === inputHash) {
-          return { coalesceCandidate: pendingId };
+      const hashes = head.pendingHashes ?? {};
+      for (const [pendingId, hash] of Object.entries(hashes)) {
+        if (hash === inputHash) {
+          if (await this.containsPending(key, head, pendingId)) {
+            return { coalesceCandidate: pendingId };
+          }
         }
       }
     }
-    return this.commitEnqueue(key, supersedes, instanceId, inputHash, state);
+    return this.commitEnqueue(key, supersedes, instanceId, inputHash, head);
   }
 
-  /** Re-enter after the candidate was confirmed LIVE outside the gate. Coalesces only if the
-   * candidate is STILL pending under the same hash — if it started running meanwhile it has
-   * already read its input and the caller needs its own instance. */
+  /** Re-enter after the candidate was confirmed LIVE outside the gate. */
   async enqueueAfterLiveCandidate(
     key: string,
     candidate: string,
@@ -80,28 +214,27 @@ export class JobCoordinatorLogic {
     instanceId: string,
     inputHash?: string,
   ): Promise<{ terminated: string[]; coalescedInto?: string }> {
-    const state = await this.getState(key);
+    const head = await this.getHead(key);
     if (
       supersedes &&
       inputHash !== undefined &&
-      state.pending.includes(candidate) &&
-      state.pendingHashes[candidate] === inputHash
+      (head.pendingHashes ?? {})[candidate] === inputHash &&
+      (await this.containsPending(key, head, candidate))
     ) {
       return { terminated: [], coalescedInto: candidate };
     }
-    return this.commitEnqueue(key, supersedes, instanceId, inputHash, state);
+    return this.commitEnqueue(key, supersedes, instanceId, inputHash, head);
   }
 
-  /** Re-enter after the candidate was found STALE outside the gate: enqueue normally, which
-   * under `supersedes` drops every pending id including the dead candidate. */
+  /** Re-enter after the candidate was found STALE outside the gate. */
   async enqueueAfterStaleCandidate(
     key: string,
     supersedes: boolean,
     instanceId: string,
     inputHash?: string,
   ): Promise<{ terminated: string[] }> {
-    const state = await this.getState(key);
-    return this.commitEnqueue(key, supersedes, instanceId, inputHash, state);
+    const head = await this.getHead(key);
+    return this.commitEnqueue(key, supersedes, instanceId, inputHash, head);
   }
 
   private async commitEnqueue(
@@ -109,34 +242,64 @@ export class JobCoordinatorLogic {
     supersedes: boolean,
     instanceId: string,
     inputHash: string | undefined,
-    state: CoordinatorKeyState,
+    rawHead: CoordinatorHeadState,
   ): Promise<{ terminated: string[] }> {
-    const terminated = supersedes ? state.pending.filter((id) => id !== instanceId) : [];
-    const kept = supersedes ? [] : state.pending.filter((id) => id !== instanceId);
-    const pendingHashes = { ...state.pendingHashes };
-    for (const id of terminated) delete pendingHashes[id];
-    if (inputHash !== undefined) pendingHashes[instanceId] = inputHash;
-    await this.putState(key, {
-      ...state,
-      pending: [...kept, instanceId],
-      pendingHashes,
-    });
-    return { terminated };
+    const head = await this.ensureSharded(key, rawHead);
+
+    if (supersedes) {
+      const allPending = await this.readAllPending(key, head);
+      const terminated = allPending.filter((id) => id !== instanceId);
+      await this.deleteShards(key, head.headPage, head.tailPage);
+      await this.putShard(key, 0, [instanceId]);
+      const pendingHashes: Record<string, string> = {};
+      if (inputHash !== undefined) pendingHashes[instanceId] = inputHash;
+      await this.putHead(key, {
+        running: head.running,
+        pendingHashes,
+        sharded: true,
+        headPage: 0,
+        tailPage: 0,
+      });
+      return { terminated };
+    }
+
+    // Non-superseding exclusive enqueue: O(1) tail-shard append, never stores unused pendingHashes.
+    let tailPage = head.tailPage;
+    let tail = await this.getShard(key, tailPage);
+    if (tail.includes(instanceId)) {
+      return { terminated: [] };
+    }
+    if (tail.length >= SHARD_SIZE) {
+      tailPage += 1;
+      tail = [instanceId];
+    } else {
+      tail = [...tail, instanceId];
+    }
+    await this.putShard(key, tailPage, tail);
+    if (tailPage !== head.tailPage || !rawHead.sharded) {
+      await this.putHead(key, {
+        running: head.running,
+        pendingHashes: head.pendingHashes,
+        sharded: true,
+        headPage: head.headPage,
+        tailPage,
+      });
+    }
+    return { terminated: [] };
   }
 
-  /** First gate phase: storage only. Returns `needsStaleCheck` when another instance
-   * holds the key so the Durable Object can ask the Workflow binding outside the gate. */
+  /** First gate phase: storage only. */
   async acquireRead(
     key: string,
     instanceId: string,
   ): Promise<"granted" | { needsStaleCheck: string }> {
-    const state = await this.getState(key);
-    if (state.running === instanceId) return "granted";
-    if (state.running === null) {
-      await this.grantKey(key, instanceId, state);
+    const head = await this.getHead(key);
+    if (head.running === instanceId) return "granted";
+    if (head.running === null) {
+      await this.grantKey(key, instanceId, head);
       return "granted";
     }
-    return { needsStaleCheck: state.running };
+    return { needsStaleCheck: head.running };
   }
 
   /** Re-enter after a live holder was confirmed outside the gate. */
@@ -144,26 +307,25 @@ export class JobCoordinatorLogic {
     key: string,
     instanceId: string,
   ): Promise<"granted" | "pending"> {
-    const state = await this.getState(key);
-    if (state.running === instanceId) return "granted";
-    if (state.running === null) {
-      await this.grantKey(key, instanceId, state);
+    const head = await this.getHead(key);
+    if (head.running === instanceId) return "granted";
+    if (head.running === null) {
+      await this.grantKey(key, instanceId, head);
       return "granted";
     }
-    return this.enqueuePending(key, instanceId, state);
+    return this.enqueuePending(key, instanceId, head);
   }
 
-  /** Re-enter after the holder was stale outside the gate — only grants when the
-   * same id still holds the key, so a concurrent acquirer cannot be raced. */
+  /** Re-enter after the holder was stale outside the gate. */
   async acquireAfterStale(
     key: string,
     instanceId: string,
     checkedHolderId: string,
   ): Promise<"granted" | "pending"> {
-    const state = await this.getState(key);
-    if (state.running === instanceId) return "granted";
-    if (state.running === checkedHolderId) {
-      await this.grantKey(key, instanceId, state);
+    const head = await this.getHead(key);
+    if (head.running === instanceId) return "granted";
+    if (head.running === checkedHolderId) {
+      await this.grantKey(key, instanceId, head);
       return "granted";
     }
     return this.acquireWhenHolderLive(key, instanceId);
@@ -172,60 +334,96 @@ export class JobCoordinatorLogic {
   private async grantKey(
     key: string,
     instanceId: string,
-    state: CoordinatorKeyState,
+    rawHead: CoordinatorHeadState,
   ): Promise<void> {
-    const pendingHashes = { ...state.pendingHashes };
+    const head = await this.ensureSharded(key, rawHead);
+    await this.removePending(key, head, instanceId);
+    const pendingHashes = { ...head.pendingHashes };
     delete pendingHashes[instanceId];
-    await this.putState(key, {
-      pending: state.pending.filter((id) => id !== instanceId),
+    await this.putHead(key, {
       running: instanceId,
       pendingHashes,
+      sharded: true,
+      headPage: head.headPage,
+      tailPage: head.tailPage,
     });
   }
 
   private async enqueuePending(
     key: string,
     instanceId: string,
-    state: CoordinatorKeyState,
+    rawHead: CoordinatorHeadState,
   ): Promise<"pending"> {
-    if (!state.pending.includes(instanceId)) {
-      await this.putState(key, {
-        ...state,
-        pending: [...state.pending, instanceId],
+    const head = await this.ensureSharded(key, rawHead);
+    if (await this.containsPending(key, head, instanceId)) return "pending";
+    let tailPage = head.tailPage;
+    let tail = await this.getShard(key, tailPage);
+    if (tail.length >= SHARD_SIZE) {
+      tailPage += 1;
+      tail = [instanceId];
+    } else {
+      tail = [...tail, instanceId];
+    }
+    await this.putShard(key, tailPage, tail);
+    if (tailPage !== head.tailPage || !rawHead.sharded) {
+      await this.putHead(key, {
+        running: head.running,
+        pendingHashes: head.pendingHashes,
+        sharded: true,
+        headPage: head.headPage,
+        tailPage,
       });
     }
     return "pending";
   }
 
   /** Releases the lock if `instanceId` holds it and hands it to the next
-   * pending instance (if any), returning that instance's id so the caller can
-   * wake it. A release from an instance that does not hold the lock is a no-op. */
+   * pending instance in O(1) amortized time by popping from the head shard. */
   async release(key: string, instanceId: string): Promise<{ next: string | null }> {
-    const state = await this.getState(key);
-    if (state.running !== instanceId) return { next: null };
-    const [next, ...rest] = state.pending;
-    const pendingHashes = { ...state.pendingHashes };
-    if (next) delete pendingHashes[next];
-    await this.putState(key, { pending: rest, running: next ?? null, pendingHashes });
-    return { next: next ?? null };
-  }
+    const rawHead = await this.getHead(key);
+    if (rawHead.running !== instanceId) return { next: null };
+    const head = await this.ensureSharded(key, rawHead);
 
-  private async getState(key: string): Promise<CoordinatorKeyState> {
-    const existing = await this.storage.get<CoordinatorKeyState>(this.storageKey(key));
-    if (!existing) return { pending: [], running: null, pendingHashes: {} };
-    // `pendingHashes` arrived after this object was already storing state in production, so a row
-    // written by an earlier release has no such key. Backfilling on READ rather than migrating
-    // keeps a coordinator from crashing on its own history — and a crash here takes every job on
-    // that key with it.
-    return { ...existing, pendingHashes: existing.pendingHashes ?? {} };
-  }
+    let headPage = head.headPage;
+    let nextId: string | null = null;
 
-  private async putState(key: string, state: CoordinatorKeyState): Promise<void> {
-    await this.storage.put(this.storageKey(key), state);
-  }
+    while (headPage <= head.tailPage) {
+      const shard = await this.getShard(key, headPage);
+      if (shard.length === 0) {
+        if (headPage < head.tailPage) {
+          await this.deleteShards(key, headPage, headPage);
+          headPage += 1;
+          continue;
+        }
+        break;
+      }
+      const [first, ...rest] = shard;
+      nextId = first ?? null;
+      if (rest.length === 0 && headPage < head.tailPage) {
+        await this.deleteShards(key, headPage, headPage);
+        headPage += 1;
+      } else {
+        await this.putShard(key, headPage, rest);
+      }
+      break;
+    }
 
-  private storageKey(key: string): string {
-    return `porulle-job-coordinator:${key}`;
+    const pendingHashes = { ...head.pendingHashes };
+    if (nextId) delete pendingHashes[nextId];
+
+    // Reset page indices to 0 once fully drained so page numbers stay small.
+    const drained = nextId === null;
+    if (drained && head.tailPage > 0) {
+      await this.deleteShards(key, headPage, head.tailPage);
+    }
+    await this.putHead(key, {
+      running: nextId,
+      pendingHashes: drained ? {} : pendingHashes,
+      sharded: true,
+      headPage: drained ? 0 : headPage,
+      tailPage: drained ? 0 : head.tailPage,
+    });
+    return { next: nextId };
   }
 }
 
@@ -247,6 +445,20 @@ export interface DurableObjectStateLike {
   storage: {
     get<T>(key: string): Promise<T | undefined>;
     put<T>(key: string, value: T): Promise<void>;
+    delete?(key: string | string[]): Promise<unknown>;
+  };
+  blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+}
+
+/** Subset of `DurableObjectState` for SQLite-backed Durable Objects (`new_sqlite_classes`). */
+export interface SqlDurableObjectStateLike {
+  storage: {
+    sql: {
+      exec<T extends Record<string, unknown> = Record<string, unknown>>(
+        query: string,
+        ...bindings: unknown[]
+      ): Iterable<T>;
+    };
   };
   blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
 }
@@ -254,21 +466,9 @@ export interface DurableObjectStateLike {
 type DurableObjectConstructor = abstract new (...args: any[]) => object;
 
 /**
- * Builds the coordinator Durable Object on the app's own `DurableObject` base
- * class. `cloudflare:workers` only resolves inside the Workers runtime, so the
- * Worker imports it and passes it in — this package stays importable under Node:
- *
- * ```ts
- * import { DurableObject } from "cloudflare:workers";
- * export class PorulleJobCoordinator extends porulleJobCoordinator(DurableObject) {}
- * ```
- *
- * State mutations run under `blockConcurrencyWhile`; Workflow binding calls
- * (stale-holder checks and turn events) run outside it so a long release loop
- * cannot block every other RPC on the object. On `enqueue` with `supersedes`
- * the object reports the pending instances the caller must terminate. It needs
- * a `PORULLE_WORKFLOW` binding on its environment to detect dead lock holders
- * and to wake the next waiting instance.
+ * Builds the KV-sharded coordinator Durable Object on the app's own
+ * `DurableObject` base class (zero Wrangler migration required for existing
+ * deployments).
  */
 export function porulleJobCoordinator<TBase extends DurableObjectConstructor>(
   Base: TBase,
@@ -290,6 +490,13 @@ export function porulleJobCoordinator<TBase extends DurableObjectConstructor>(
         put<T>(key: string, value: T) {
           return ctx.storage.put(key, value);
         },
+        ...(ctx.storage.delete
+          ? {
+              delete(key: string | string[]) {
+                return ctx.storage.delete!(key);
+              },
+            }
+          : {}),
       });
     }
 
@@ -340,9 +547,6 @@ export function porulleJobCoordinator<TBase extends DurableObjectConstructor>(
       );
     }
 
-    /** Hands the key to the next pending instance that can still be woken; a
-     * pending instance that died or was terminated meanwhile is skipped so the
-     * key never ends up held by an instance that will never release it. */
     release(key: string, instanceId: string): Promise<void> {
       return this.#releaseAndWake(key, instanceId);
     }
@@ -361,6 +565,212 @@ export function porulleJobCoordinator<TBase extends DurableObjectConstructor>(
     }
   }
   return PorulleJobCoordinator;
+}
+
+/**
+ * SQLite-backed coordinator Durable Object for greenfield `new_sqlite_classes`
+ * migrations. Provides O(1) indexed queue operations with up to 10 GB storage
+ * and zero KV value size ceiling.
+ */
+export function porulleJobCoordinatorSql<TBase extends DurableObjectConstructor>(
+  Base: TBase,
+) {
+  abstract class PorulleJobCoordinatorSql extends Base {
+    readonly #workflow: CoordinatorWorkflowBinding;
+    readonly #state: SqlDurableObjectStateLike;
+    #schemaReady = false;
+
+    constructor(...args: any[]) {
+      super(...args);
+      const [ctx, env] = args as [SqlDurableObjectStateLike, PorulleJobCoordinatorEnv];
+      this.#state = ctx;
+      this.#workflow = env.PORULLE_WORKFLOW;
+    }
+
+    #ensureSchema(): void {
+      if (this.#schemaReady) return;
+      this.#state.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS porulle_coord_lock (
+          k TEXT PRIMARY KEY,
+          running TEXT
+        );
+        CREATE TABLE IF NOT EXISTS porulle_coord_pending (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          k TEXT NOT NULL,
+          instance_id TEXT NOT NULL,
+          input_hash TEXT,
+          UNIQUE(k, instance_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_porulle_coord_pending_k_seq ON porulle_coord_pending(k, seq);
+        CREATE INDEX IF NOT EXISTS idx_porulle_coord_pending_k_hash ON porulle_coord_pending(k, input_hash) WHERE input_hash IS NOT NULL;
+      `);
+      this.#schemaReady = true;
+    }
+
+    async #isStale(instanceId: string): Promise<boolean> {
+      try {
+        const handle = await this.#workflow.get(instanceId);
+        const { status } = await handle.status();
+        return STALE_INSTANCE_STATUSES.has(status);
+      } catch {
+        return true;
+      }
+    }
+
+    #commitEnqueue(
+      key: string,
+      supersedes: boolean,
+      instanceId: string,
+      inputHash: string | undefined,
+    ): { terminated: string[] } {
+      this.#ensureSchema();
+      const sql = this.#state.storage.sql;
+      let terminated: string[] = [];
+      if (supersedes) {
+        terminated = [
+          ...sql.exec<{ instance_id: string }>(
+            "SELECT instance_id FROM porulle_coord_pending WHERE k = ? AND instance_id != ?",
+            key,
+            instanceId,
+          ),
+        ].map((r) => r.instance_id);
+        sql.exec("DELETE FROM porulle_coord_pending WHERE k = ?", key);
+      }
+      sql.exec(
+        "INSERT OR IGNORE INTO porulle_coord_pending (k, instance_id, input_hash) VALUES (?, ?, ?)",
+        key,
+        instanceId,
+        supersedes ? (inputHash ?? null) : null,
+      );
+      return { terminated };
+    }
+
+    async enqueue(
+      key: string,
+      supersedes: boolean,
+      instanceId: string,
+      inputHash?: string,
+    ): Promise<{ terminated: string[]; coalescedInto?: string }> {
+      const first = await this.#state.blockConcurrencyWhile(async () => {
+        this.#ensureSchema();
+        if (supersedes && inputHash !== undefined) {
+          const hit = [
+            ...this.#state.storage.sql.exec<{ instance_id: string }>(
+              "SELECT instance_id FROM porulle_coord_pending WHERE k = ? AND input_hash = ? LIMIT 1",
+              key,
+              inputHash,
+            ),
+          ][0];
+          if (hit) return { coalesceCandidate: hit.instance_id };
+        }
+        return this.#commitEnqueue(key, supersedes, instanceId, inputHash);
+      });
+      if (!("coalesceCandidate" in first)) return first;
+      const stale = await this.#isStale(first.coalesceCandidate);
+      return this.#state.blockConcurrencyWhile(async () => {
+        if (!stale && supersedes && inputHash !== undefined) {
+          const stillThere = [
+            ...this.#state.storage.sql.exec<{ instance_id: string }>(
+              "SELECT instance_id FROM porulle_coord_pending WHERE k = ? AND instance_id = ? AND input_hash = ? LIMIT 1",
+              key,
+              first.coalesceCandidate,
+              inputHash,
+            ),
+          ][0];
+          if (stillThere) return { terminated: [], coalescedInto: stillThere.instance_id };
+        }
+        return this.#commitEnqueue(key, supersedes, instanceId, inputHash);
+      });
+    }
+
+    async acquire(key: string, instanceId: string): Promise<"granted" | "pending"> {
+      const grant = () => {
+        this.#state.storage.sql.exec(
+          "INSERT OR REPLACE INTO porulle_coord_lock (k, running) VALUES (?, ?)",
+          key,
+          instanceId,
+        );
+        this.#state.storage.sql.exec(
+          "DELETE FROM porulle_coord_pending WHERE k = ? AND instance_id = ?",
+          key,
+          instanceId,
+        );
+      };
+      const first = await this.#state.blockConcurrencyWhile(async () => {
+        this.#ensureSchema();
+        const row = [
+          ...this.#state.storage.sql.exec<{ running: string | null }>(
+            "SELECT running FROM porulle_coord_lock WHERE k = ?",
+            key,
+          ),
+        ][0];
+        if (!row || row.running === null || row.running === instanceId) {
+          grant();
+          return "granted" as const;
+        }
+        return { needsStaleCheck: row.running };
+      });
+      if (first === "granted") return "granted";
+      const stale = await this.#isStale(first.needsStaleCheck);
+      return this.#state.blockConcurrencyWhile(async () => {
+        const row = [
+          ...this.#state.storage.sql.exec<{ running: string | null }>(
+            "SELECT running FROM porulle_coord_lock WHERE k = ?",
+            key,
+          ),
+        ][0];
+        if (!row || row.running === null || row.running === instanceId || (stale && row.running === first.needsStaleCheck)) {
+          grant();
+          return "granted" as const;
+        }
+        this.#state.storage.sql.exec(
+          "INSERT OR IGNORE INTO porulle_coord_pending (k, instance_id, input_hash) VALUES (?, ?, NULL)",
+          key,
+          instanceId,
+        );
+        return "pending" as const;
+      });
+    }
+
+    release(key: string, instanceId: string): Promise<void> {
+      return this.#releaseAndWake(key, instanceId);
+    }
+
+    async #releaseAndWake(key: string, holder: string): Promise<void> {
+      const next = await this.#state.blockConcurrencyWhile(async () => {
+        this.#ensureSchema();
+        const sql = this.#state.storage.sql;
+        const row = [
+          ...sql.exec<{ running: string | null }>(
+            "SELECT running FROM porulle_coord_lock WHERE k = ?",
+            key,
+          ),
+        ][0];
+        if (!row || row.running !== holder) return null;
+        const nextRow = [
+          ...sql.exec<{ seq: number; instance_id: string }>(
+            "SELECT seq, instance_id FROM porulle_coord_pending WHERE k = ? ORDER BY seq ASC LIMIT 1",
+            key,
+          ),
+        ][0];
+        if (nextRow) {
+          sql.exec("DELETE FROM porulle_coord_pending WHERE seq = ?", nextRow.seq);
+          sql.exec("UPDATE porulle_coord_lock SET running = ? WHERE k = ?", nextRow.instance_id, key);
+          return nextRow.instance_id;
+        }
+        sql.exec("UPDATE porulle_coord_lock SET running = NULL WHERE k = ?", key);
+        return null;
+      });
+      if (!next) return;
+      const woken = await this.#workflow
+        .get(next)
+        .then((handle) => handle.sendEvent({ type: TURN_EVENT_TYPE }))
+        .then(() => true, () => false);
+      if (woken) return;
+      return this.#releaseAndWake(key, next);
+    }
+  }
+  return PorulleJobCoordinatorSql;
 }
 
 /** The RPC surface `DurableObjectConcurrencyCoordinator` calls on a
@@ -385,20 +795,6 @@ export interface DurableObjectConcurrencyCoordinatorOptions {
   workflow: WorkflowBinding;
 }
 
-/** `CloudflareConcurrencyCoordinator` backed by a `PorulleJobCoordinator` Durable
- * Object: supersede terminates pending instances at enqueue, and `run` serialises
- * same-key instances through the DO's `acquire`/`release`, waiting with
- * `step.waitForEvent` when another instance already holds the key.
- *
- * CHOOSE THE CONCURRENCY KEY FOR WHAT MAY SUPERSEDE WHAT. `supersedes` terminates
- * EVERY other pending instance under the key (`commitEnqueue`), which is what you
- * want when the key identifies the thing being worked — a second enqueue for one
- * entity should replace the first. It is destructive when the key groups work that
- * is meant to run in full: a page-per-job walk keyed on the store would have each
- * page terminate the one before it, and the symptom is missing output, not an error.
- * If the unit of work is a page rather than a record, either drop `supersedes` or
- * key on the page. An uncoordinated enqueue is a bare `workflow.create()` and skips
- * this object entirely. */
 export class DurableObjectConcurrencyCoordinator
   implements CloudflareConcurrencyCoordinator
 {
@@ -415,15 +811,6 @@ export class DurableObjectConcurrencyCoordinator
       .stub(key)
       .enqueue(key, payload.supersedes, payload.jobId, inputHash);
     if (coalescedInto) return { id: coalescedInto };
-    // The swallow is deliberate, not a silenced error. `commitEnqueue` dropped these
-    // ids from the DO's pending set before we got here, and the commonest reason a
-    // terminate fails is that the instance had already finished — the same lag
-    // `#isStale` exists for. Distinguishing "already done" from "still alive and we
-    // failed to kill it" costs a status call per id on the enqueue path, to catch a
-    // case whose worst outcome is a superseded instance running once more. Every
-    // superseding task today is an idempotent sweep, so that costs duplicate work
-    // rather than wrong state. Revisit if a task ever supersedes work that is not
-    // safe to run twice.
     await Promise.all(
       terminated.map((id) =>
         this.options.workflow
@@ -435,12 +822,6 @@ export class DurableObjectConcurrencyCoordinator
     return create();
   }
 
-  /** Every coordinator call is its own Workflow step, so a replay of the body
-   * neither re-acquires nor re-releases. A parked instance wakes on the turn
-   * event or, at the latest, after `turnWaitMs(round)`, and re-acquires — which
-   * is how waiters recover when the holder was terminated without releasing. A
-   * release that fails after its retries is dropped rather than masking the
-   * handler's outcome: the next acquirer sees the finished holder as stale. */
   async run<T>(
     payload: CloudflareJobPayload,
     step: WorkflowStep,

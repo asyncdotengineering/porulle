@@ -130,6 +130,11 @@ export class WebhookDeliveryWorker {
         signal: AbortSignal.timeout(10_000),
       });
 
+      const statusCode = response.status;
+      const ok = response.ok;
+      // Release the underlying socket immediately in edge runtimes (workerd stalls unconsumed response bodies).
+      await response.body?.cancel().catch(() => undefined);
+
       const delayMs = deliveryBackoffDelayMs(jobAttempt, args.retryBackoff);
       const willRetryJob = jobAttempt < jobMaxAttempts;
 
@@ -137,17 +142,17 @@ export class WebhookDeliveryWorker {
         endpointId: args.endpoint.id,
         eventName: args.eventName,
         payload: args.payload,
-        statusCode: response.status,
+        statusCode,
         attemptCount: jobAttempt,
-        ...(response.ok ? { deliveredAt: new Date() } : { failedAt: new Date() }),
-        ...(!response.ok && willRetryJob && delayMs !== undefined
+        ...(ok ? { deliveredAt: new Date() } : { failedAt: new Date() }),
+        ...(!ok && willRetryJob && delayMs !== undefined
           ? { nextRetryAt: new Date(Date.now() + delayMs) }
           : {}),
       });
 
-      if (response.ok) return;
+      if (ok) return;
 
-      throw new HttpResponseWebhookError(response.status);
+      throw new HttpResponseWebhookError(statusCode);
     } catch (err) {
       if (err instanceof HttpResponseWebhookError) {
         throw err;

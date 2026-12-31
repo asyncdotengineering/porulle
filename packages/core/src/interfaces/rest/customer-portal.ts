@@ -262,9 +262,11 @@ export function createCustomerPortalRoutes(kernel: Kernel) {
 
     if (!cartResult.ok) return c.json({ error: cartResult.error }, 500);
 
-    const addResults = await Promise.all(
-      orderResult.value.lineItems.map((lineItem) =>
-        kernel.services.cart.addItem(
+    // Bound concurrency so large reorders do not exhaust the per-invocation DB pool.
+    const addResults: Array<Awaited<ReturnType<typeof kernel.services.cart.addItem>>> = [];
+    for (const lineItem of orderResult.value.lineItems) {
+      addResults.push(
+        await kernel.services.cart.addItem(
           {
             cartId: cartResult.value.id,
             entityId: lineItem.entityId,
@@ -277,8 +279,8 @@ export function createCustomerPortalRoutes(kernel: Kernel) {
           },
           actor,
         ),
-      ),
-    );
+      );
+    }
 
     const failures = addResults
       .map((item, index) =>

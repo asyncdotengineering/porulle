@@ -372,6 +372,7 @@ export {
   DurableObjectConcurrencyCoordinator,
   JobCoordinatorLogic,
   porulleJobCoordinator,
+  porulleJobCoordinatorSql,
 } from "./coordinator.js";
 export type {
   CoordinatorStorage,
@@ -380,4 +381,5 @@ export type {
   DurableObjectConcurrencyCoordinatorOptions,
   DurableObjectStateLike,
   PorulleJobCoordinatorEnv,
+  SqlDurableObjectStateLike,
 } from "./coordinator.js";
