@@ -18,7 +18,7 @@ import { createModuleHookContext } from "../../kernel/hooks/create-context.js";
 import type { AfterHook, BeforeHook } from "../../kernel/hooks/types.js";
 import type { HookRegistry } from "../../kernel/hooks/registry.js";
 import { Err, Ok, type Result } from "../../kernel/result.js";
-import { paginate, type Pagination } from "../../utils/pagination.js";
+import { buildPagination, type Pagination } from "../../utils/pagination.js";
 import type { DatabaseAdapter } from "../../kernel/database/adapter.js";
 import type { TxContext } from "../../kernel/database/tx-context.js";
 import { CartRepository, type Cart, type CartLineItem } from "./repository/index.js";
@@ -536,17 +536,20 @@ export class CartService {
       return Err(toCommerceError(error));
     }
     const orgId = resolveOrgIdForCommerce(actor ?? ctx?.actor ?? null, this.deps.config);
-    const rows = await this.repo.list(
+    const page = Math.max(1, filter?.page ?? 1);
+    const limit = Math.max(1, filter?.limit ?? 20);
+    const offset = (page - 1) * limit;
+    const { items, total } = await this.repo.listPaged(
       orgId,
       {
         ...(filter?.status !== undefined ? { status: filter.status } : {}),
         ...(filter?.olderThan !== undefined ? { olderThan: filter.olderThan } : {}),
         ...(filter?.hasCustomer !== undefined ? { hasCustomer: filter.hasCustomer } : {}),
       },
+      { limit, offset },
       ctx,
     );
-    const paged = paginate(rows, filter?.page ?? 1, filter?.limit ?? 20);
-    return Ok({ items: paged.items, pagination: paged.pagination });
+    return Ok({ items, pagination: buildPagination(total, page, limit) });
   }
 
   /**

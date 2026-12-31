@@ -1,4 +1,4 @@
-import { eq, and, or, gte, lte, desc, sql } from "drizzle-orm";
+import { eq, and, or, gte, lte, desc, count, inArray, sql } from "drizzle-orm";
 import type { TxContext } from "../../../kernel/database/tx-context.js";
 import type {
   DrizzleDatabase,
@@ -163,6 +163,81 @@ export class OrdersRepository {
     return query;
   }
 
+  /**
+   * SQL-pushed paginated order listing (avoids loading all org/customer orders
+   * into isolate memory).
+   */
+  async findPaged(
+    orgId: string,
+    options: {
+      status?: string;
+      customerId?: string;
+      limit: number;
+      offset: number;
+    },
+    ctx?: TxContext,
+  ): Promise<{ items: Order[]; total: number }> {
+    const db = this.getDb(ctx);
+    const conditions = [eq(orders.organizationId, orgId)];
+    if (options.customerId) {
+      conditions.push(eq(orders.customerId, options.customerId));
+    }
+    if (options.status) {
+      conditions.push(eq(orders.status, options.status));
+    }
+    const whereClause = conditions.length === 1 ? conditions[0] : and(...conditions);
+
+    const [items, countRows] = await Promise.all([
+      db
+        .select()
+        .from(orders)
+        .where(whereClause)
+        .orderBy(desc(orders.placedAt))
+        .limit(Math.max(1, options.limit))
+        .offset(Math.max(0, options.offset)),
+      db
+        .select({ total: count() })
+        .from(orders)
+        .where(whereClause),
+    ]);
+
+    return { items, total: Number(countRows[0]?.total ?? 0) };
+  }
+
+  /**
+   * Single-query SQL lifetime-spend rollup for a customer, excluding
+   * refunded/voided orders — avoids pulling every historical order into JS.
+   */
+  async getCustomerTotals(
+    orgId: string,
+    customerId: string,
+    status?: string,
+    ctx?: TxContext,
+  ): Promise<{ count: number; lifetimeSpend: number; averageBasket: number }> {
+    const db = this.getDb(ctx);
+    const conditions = [
+      eq(orders.organizationId, orgId),
+      eq(orders.customerId, customerId),
+    ];
+    if (status) {
+      conditions.push(eq(orders.status, status));
+    }
+    const rows = await db
+      .select({
+        totalCount: count(),
+        lifetimeSpend: sql<string>`COALESCE(SUM(CASE WHEN ${orders.status} NOT IN ('refunded', 'voided') THEN ${orders.grandTotal} ELSE 0 END), 0)`,
+      })
+      .from(orders)
+      .where(and(...conditions));
+    const totalCount = Number(rows[0]?.totalCount ?? 0);
+    const lifetimeSpend = Number(rows[0]?.lifetimeSpend ?? 0);
+    return {
+      count: totalCount,
+      lifetimeSpend,
+      averageBasket: totalCount > 0 ? Math.round(lifetimeSpend / totalCount) : 0,
+    };
+  }
+
   async findByIdempotencyKey(
     orgId: string,
     idempotencyKey: string,
@@ -261,6 +336,18 @@ export class OrdersRepository {
       .select()
       .from(orderLineItems)
       .where(eq(orderLineItems.orderId, orderId));
+  }
+
+  async findLineItemsByOrderIds(
+    orderIds: string[],
+    ctx?: TxContext,
+  ): Promise<OrderLineItem[]> {
+    if (orderIds.length === 0) return [];
+    const db = this.getDb(ctx);
+    return db
+      .select()
+      .from(orderLineItems)
+      .where(inArray(orderLineItems.orderId, orderIds));
   }
 
   async createLineItem(

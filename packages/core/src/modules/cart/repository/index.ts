@@ -1,4 +1,4 @@
-import { eq, and, lt, desc, isNull, isNotNull, sql } from "drizzle-orm";
+import { eq, and, lt, desc, count, isNull, isNotNull, sql } from "drizzle-orm";
 import type { TxContext } from "../../../kernel/database/tx-context.js";
 import type {
   DrizzleDatabase,
@@ -91,6 +91,49 @@ export class CartRepository {
       .where(and(...conditions))
       .orderBy(desc(carts.updatedAt));
     return rows.map((r) => ({ ...r.cart, customerEmail: r.customerEmail ?? null }));
+  }
+
+  async listPaged(
+    orgId: string,
+    filter: { status?: string; olderThan?: Date; hasCustomer?: boolean } | undefined,
+    pagination: { limit: number; offset: number },
+    ctx?: TxContext,
+  ): Promise<{ items: Array<Cart & { customerEmail: string | null }>; total: number }> {
+    const db = this.getDb(ctx);
+    const conditions = [eq(carts.organizationId, orgId)];
+    if (filter?.status) {
+      conditions.push(eq(carts.status, filter.status as Cart["status"]));
+    }
+    if (filter?.olderThan) {
+      conditions.push(lt(carts.updatedAt, filter.olderThan));
+    }
+    if (filter?.hasCustomer === true) {
+      conditions.push(isNotNull(carts.customerId));
+    }
+    if (filter?.hasCustomer === false) {
+      conditions.push(isNull(carts.customerId));
+    }
+    const whereClause = and(...conditions);
+
+    const [rows, countRows] = await Promise.all([
+      db
+        .select({ cart: carts, customerEmail: customers.email })
+        .from(carts)
+        .leftJoin(customers, eq(carts.customerId, customers.id))
+        .where(whereClause)
+        .orderBy(desc(carts.updatedAt))
+        .limit(Math.max(1, pagination.limit))
+        .offset(Math.max(0, pagination.offset)),
+      db
+        .select({ total: count() })
+        .from(carts)
+        .where(whereClause),
+    ]);
+
+    return {
+      items: rows.map((r) => ({ ...r.cart, customerEmail: r.customerEmail ?? null })),
+      total: Number(countRows[0]?.total ?? 0),
+    };
   }
 
   async findExpiredCarts(ctx?: TxContext): Promise<Cart[]> {

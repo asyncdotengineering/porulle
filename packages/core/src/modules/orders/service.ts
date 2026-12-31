@@ -24,7 +24,7 @@ import {
 } from "../../kernel/state-machine/machine.js";
 import { Err, Ok, type Result } from "../../kernel/result.js";
 import { makeIdempotencyScope } from "../../utils/id.js";
-import { paginate, type Pagination } from "../../utils/pagination.js";
+import { buildPagination, type Pagination } from "../../utils/pagination.js";
 import {
   withTransaction,
   type TxContext,
@@ -152,6 +152,30 @@ export class OrderService {
   ): Promise<HydratedOrder> {
     const lineItems = await this.repo.findLineItemsByOrderId(order.id, ctx);
     return { ...order, lineItems };
+  }
+
+  private async hydrateOrders(
+    orderList: Order[],
+    ctx?: TxContext,
+  ): Promise<HydratedOrder[]> {
+    if (orderList.length === 0) return [];
+    const allLines = await this.repo.findLineItemsByOrderIds(
+      orderList.map((o) => o.id),
+      ctx,
+    );
+    const byOrderId = new Map<string, OrderLineItem[]>();
+    for (const line of allLines) {
+      const bucket = byOrderId.get(line.orderId);
+      if (bucket) {
+        bucket.push(line);
+      } else {
+        byOrderId.set(line.orderId, [line]);
+      }
+    }
+    return orderList.map((order) => ({
+      ...order,
+      lineItems: byOrderId.get(order.id) ?? [],
+    }));
   }
 
   /**
@@ -835,24 +859,24 @@ export class OrderService {
     }
 
     const orgId = resolveOrgIdForCommerce(actor, this.deps.config);
-    let items: Order[];
-    if (params.status) {
-      items = await this.repo.findByStatus(orgId, params.status, ctx);
-    } else {
-      items = await this.repo.findAll(orgId, undefined, ctx);
-    }
+    const page = Math.max(1, params.page ?? 1);
+    const limit = Math.max(1, params.limit ?? 20);
+    const offset = (page - 1) * limit;
 
-    // Sort by placedAt descending (in-memory, as findAll already sorts)
-    items.sort((a, b) => b.placedAt.getTime() - a.placedAt.getTime());
-
-    const paged = paginate(items, params.page ?? 1, params.limit ?? 20);
-    const hydratedItems = await Promise.all(
-      paged.items.map((order) => this.hydrateOrder(order, ctx)),
+    const { items, total } = await this.repo.findPaged(
+      orgId,
+      {
+        ...(params.status ? { status: params.status } : {}),
+        limit,
+        offset,
+      },
+      ctx,
     );
+    const hydratedItems = await this.hydrateOrders(items, ctx);
 
     return Ok({
       items: hydratedItems,
-      pagination: paged.pagination,
+      pagination: buildPagination(total, page, limit),
     });
   }
 
@@ -863,38 +887,30 @@ export class OrderService {
     ctx?: TxContext,
   ): Promise<Result<OrderListResult>> {
     const orgId = resolveOrgIdForCommerce(actor ?? ctx?.actor ?? null, this.deps.config);
-    let items = await this.repo.findByCustomerId(orgId, customerId, ctx);
+    const page = Math.max(1, params.page ?? 1);
+    const limit = Math.max(1, params.limit ?? 20);
+    const offset = (page - 1) * limit;
 
-    if (params.status) {
-      items = items.filter((order) => order.status === params.status);
-    }
-
-    items.sort((a, b) => b.placedAt.getTime() - a.placedAt.getTime());
-
-    // Lifetime rollup over the full (un-paginated) set, computed server-side.
-    // Refunds/voids are excluded from lifetimeSpend.
-    let totals: CustomerOrderTotals | undefined;
-    if (params.includeTotals) {
-      const excluded = new Set(["refunded", "voided"]);
-      const count = items.length;
-      const lifetimeSpend = items
-        .filter((order) => !excluded.has(order.status))
-        .reduce((sum, order) => sum + order.grandTotal, 0);
-      totals = {
-        count,
-        lifetimeSpend,
-        averageBasket: count > 0 ? Math.round(lifetimeSpend / count) : 0,
-      };
-    }
-
-    const paged = paginate(items, params.page ?? 1, params.limit ?? 20);
-    const hydratedItems = await Promise.all(
-      paged.items.map((order) => this.hydrateOrder(order, ctx)),
-    );
+    const [paged, totals] = await Promise.all([
+      this.repo.findPaged(
+        orgId,
+        {
+          customerId,
+          ...(params.status ? { status: params.status } : {}),
+          limit,
+          offset,
+        },
+        ctx,
+      ),
+      params.includeTotals
+        ? this.repo.getCustomerTotals(orgId, customerId, params.status, ctx)
+        : Promise.resolve(undefined),
+    ]);
+    const hydratedItems = await this.hydrateOrders(paged.items, ctx);
 
     return Ok({
       items: hydratedItems,
-      pagination: paged.pagination,
+      pagination: buildPagination(paged.total, page, limit),
       ...(totals ? { totals } : {}),
     });
   }
