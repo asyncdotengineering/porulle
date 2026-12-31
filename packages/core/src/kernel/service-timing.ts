@@ -29,7 +29,11 @@ export function withTiming<T extends object>(
   logger: TimingLogger,
   slowThresholdMs = 100,
 ): T {
-  const wrapperCache = new Map<string, (...args: unknown[]) => unknown>();
+  // Key by the underlying function identity (not property name) so steady-state
+  // calls reuse a single wrapper without allocating per call, while plugins or
+  // guards that wrap/reassign methods via assignment or Object.defineProperty
+  // after reading the original method immediately take effect.
+  const wrapperCache = new WeakMap<(...args: unknown[]) => unknown, (...args: unknown[]) => unknown>();
 
   return new Proxy(service, {
     get(target, prop, receiver) {
@@ -44,16 +48,17 @@ export function withTiming<T extends object>(
       const methodName = String(prop);
       if (methodName.startsWith("_")) return value;
 
-      const cached = wrapperCache.get(methodName);
+      const fn = value as (...args: unknown[]) => unknown;
+      const cached = wrapperCache.get(fn);
       if (cached !== undefined) return cached;
 
       const wrapped = function proxiedMethod(this: unknown, ...args: unknown[]) {
         const start = performance.now();
 
-        // Call the original method
+        // Call the current method
         let result: unknown;
         try {
-          result = value.apply(target, args);
+          result = fn.apply(target, args);
         } catch (err) {
           // Synchronous throw
           const durationMs = Math.round(performance.now() - start);
@@ -91,7 +96,7 @@ export function withTiming<T extends object>(
         return result;
       };
 
-      wrapperCache.set(methodName, wrapped);
+      wrapperCache.set(fn, wrapped);
       return wrapped;
     },
   });
