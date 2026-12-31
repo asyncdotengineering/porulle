@@ -1,12 +1,11 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 import type { Kernel } from "../../runtime/kernel.js";
 import {
-  AUTHENTICATION_REQUIRED_MESSAGE,
   assertPermission,
-  isUnauthenticatedActor,
   requireUserId,
 } from "../../auth/permissions.js";
 import type { Actor } from "../../auth/types.js";
+import { customerPortalSessionGuard } from "./customer-portal-guard.js";
 import type { AppEnv } from "./utils.js";
 import {
   getProfileRoute,
@@ -21,7 +20,7 @@ import {
   updateProfileRoute,
   createAddressRoute,
 } from "./schemas/customer-portal.js";
-import { isUUID, mapErrorToStatus, markRoutePermissionGuard } from "./utils.js";
+import { isUUID, mapErrorToStatus } from "./utils.js";
 
 type AuthenticatedActor = Actor & { userId: string };
 
@@ -33,27 +32,7 @@ export function createCustomerPortalRoutes(kernel: Kernel) {
   // that names a person: a key is not that person's signed-in session. It is
   // also what makes the `AuthenticatedActor` cast below true: every route under
   // this guard reads `actor.userId` as a string.
-  router.use("*", markRoutePermissionGuard(async (c, next) => {
-    const actor = c.get("actor") as Actor | null;
-    if (isUnauthenticatedActor(actor)) {
-      return c.json(
-        { error: { code: "UNAUTHORIZED", message: AUTHENTICATION_REQUIRED_MESSAGE } },
-        401,
-      );
-    }
-    if (actor?.type !== "user" || !actor.userId) {
-      return c.json(
-        {
-          error: {
-            code: "FORBIDDEN",
-            message: "The customer portal requires a signed-in user, not an API key.",
-          },
-        },
-        403,
-      );
-    }
-    await next();
-  }));
+  router.use("*", customerPortalSessionGuard());
 
   /**
    * Resolves an actor whose userId is the customer profile UUID (not the Better Auth user ID).

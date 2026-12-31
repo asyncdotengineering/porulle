@@ -386,22 +386,29 @@ export async function createServer(config: CommerceConfig) {
   });
 
   // ─── Routes ──────────────────────────────────────────────────────────
-  // Route and zod schema construction is ~40 ms of module init; load it when the server is built.
-  const [{ createRestRoutes }, { createCustomerPortalRoutes }] = await Promise.all([
-    import("../interfaces/rest/index.js"),
-    import("../interfaces/rest/customer-portal.js"),
-  ]);
-  app.route("/api", createRestRoutes(kernel));
-  // Mounted under /api so the auth middleware, rate limiter, CSRF, and
-  // body-limit stack apply (all are scoped to /api/*).
-  app.route("/api/me", createCustomerPortalRoutes(kernel));
+  // OpenAPI spec — disabled in production unless explicitly enabled
+  const exposeSpec = config.exposeOpenApiSpec ?? !isProd;
+  const lazyRoutes = config.lazyRoutes ?? (isProd && !exposeSpec);
+
+  if (lazyRoutes) {
+    const { mountLazyRestRoutes } = await import("../interfaces/rest/lazy-rest.js");
+    mountLazyRestRoutes(app, kernel, { isProd, logger });
+  } else {
+    // Route and zod schema construction is ~40 ms of module init; load it when the server is built.
+    const [{ createRestRoutes }, { createCustomerPortalRoutes }] = await Promise.all([
+      import("../interfaces/rest/index.js"),
+      import("../interfaces/rest/customer-portal.js"),
+    ]);
+    app.route("/api", createRestRoutes(kernel));
+    // Mounted under /api so the auth middleware, rate limiter, CSRF, and
+    // body-limit stack apply (all are scoped to /api/*).
+    app.route("/api/me", createCustomerPortalRoutes(kernel));
+  }
 
   if (config.routes) {
     config.routes(app, buildConfigRoutesKernel(kernel), auth);
   }
 
-  // OpenAPI spec — disabled in production unless explicitly enabled
-  const exposeSpec = config.exposeOpenApiSpec ?? !isProd;
   if (exposeSpec) {
     app.doc("/api/doc", {
       openapi: "3.0.0",

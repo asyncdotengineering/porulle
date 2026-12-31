@@ -43,9 +43,7 @@ function splitPath(path: string): string[] {
   return path.split("/").filter(Boolean);
 }
 
-function pathPatternCovers(pattern: string, target: string): boolean {
-  const patternParts = splitPath(pattern);
-  const targetParts = splitPath(target);
+function pathPartsCover(patternParts: readonly string[], targetParts: readonly string[]): boolean {
   const wildcardIndex = patternParts.indexOf("*");
   if (wildcardIndex >= 0) {
     if (wildcardIndex !== patternParts.length - 1 || targetParts.length < wildcardIndex) return false;
@@ -53,16 +51,23 @@ function pathPatternCovers(pattern: string, target: string): boolean {
     return false;
   }
 
-  return patternParts.every((part, index) => {
+  for (let index = 0; index < patternParts.length; index++) {
+    const part = patternParts[index];
     if (part === "*") return true;
     const targetPart = targetParts[index];
-    return part.startsWith(":") || part === targetPart;
-  });
+    if (!part!.startsWith(":") && part !== targetPart) return false;
+  }
+  return true;
 }
 
-function publicRouteCovers(route: RouterRoute): boolean {
-  return PUBLIC_ROUTES.some((publicRoute) =>
-    publicRoute.method === route.method && pathPatternCovers(publicRoute.path, route.path),
+const PRE_SPLIT_PUBLIC_ROUTES = PUBLIC_ROUTES.map((publicRoute) => ({
+  method: publicRoute.method,
+  parts: splitPath(publicRoute.path),
+}));
+
+function publicRouteCovers(method: string, targetParts: readonly string[]): boolean {
+  return PRE_SPLIT_PUBLIC_ROUTES.some(
+    (publicRoute) => publicRoute.method === method && pathPartsCover(publicRoute.parts, targetParts),
   );
 }
 
@@ -73,7 +78,7 @@ function routeKey(route: RouterRoute): string {
 export function findUncoveredRoutes(app: RouteTableApp): string[] {
   const routes = app.routes;
   const guardedRoutes = routes
-    .map((route, index) => ({ route, index }))
+    .map((route, index) => ({ route, index, parts: splitPath(route.path) }))
     .filter(({ route }) => route.method === "ALL" && hasPermissionGuard(route.handler));
   const endpoints = new Map<string, { route: RouterRoute; index: number }>();
 
@@ -85,12 +90,17 @@ export function findUncoveredRoutes(app: RouteTableApp): string[] {
 
   return [...endpoints.values()]
     .filter(({ route, index }) => {
-      if (publicRouteCovers(route)) return false;
+      const targetParts = splitPath(route.path);
+      if (publicRouteCovers(route.method, targetParts)) return false;
       const directlyGuarded = hasPermissionGuard(route.handler, route.method);
-      const coveredByMiddleware = guardedRoutes.some(({ route: guard, index: guardIndex }) =>
-        guardIndex <= index && pathPatternCovers(guard.path, route.path) && hasPermissionGuard(guard.handler, route.method),
+      if (directlyGuarded) return false;
+      const coveredByMiddleware = guardedRoutes.some(
+        ({ route: guard, index: guardIndex, parts }) =>
+          guardIndex <= index &&
+          pathPartsCover(parts, targetParts) &&
+          hasPermissionGuard(guard.handler, route.method),
       );
-      return !directlyGuarded && !coveredByMiddleware;
+      return !coveredByMiddleware;
     })
     .map(({ route }) => routeKey(route));
 }
