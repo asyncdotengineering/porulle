@@ -1,5 +1,11 @@
 # @porulle/core
 
+## 0.91.1
+
+### Patch Changes
+
+- Key `withTiming` proxy wrapper cache by underlying function identity (`WeakMap<Function, Function>`) instead of property name so plugin and tenant-isolation guards that wrap or redefine service methods after reading the original method take effect immediately while preserving zero-allocation steady-state memoization. ([#220](https://github.com/asyncdotengineering/porulle/issues/220))
+
 ## 0.91.0
 
 ### Minor Changes
