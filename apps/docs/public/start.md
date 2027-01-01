@@ -34,7 +34,7 @@ curl http://localhost:4000/api/catalog/entities   # the (empty) catalog
 ```
 
 That's a working store: catalog, cart, checkout, orders, inventory, payments,
-auth + API keys, and an MCP endpoint at `/mcp` — all running.
+auth + API keys, and OpenAPI docs at `/api/doc` — all running.
 
 ## 2. What's already done (the 80%)
 
