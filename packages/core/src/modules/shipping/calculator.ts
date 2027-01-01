@@ -4,12 +4,13 @@ import type { CatalogRepository } from "../catalog/repository/index.js";
 
 export interface ShippingAddress {
   country: string;
-  postalCode: string;
+  postalCode?: string;
   state?: string;
   city?: string;
   line1?: string;
   line2?: string;
   phone?: string;
+  email?: string;
   firstName?: string;
   lastName?: string;
   name?: string;

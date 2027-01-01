@@ -40,7 +40,7 @@ interface PaymentsServiceLike {
     paymentMethodId?: string,
   ): Promise<{
     ok: boolean;
-    value?: { status?: string; amountCaptured: number };
+    value?: { status?: string; amountCaptured: number; currency?: string };
     error?: { message: string };
   }>;
   refund(
@@ -277,8 +277,33 @@ export const capturePaymentStep: Step<
 
     const captureStatus = result.value?.status?.toLowerCase();
     const reported = result.value?.amountCaptured;
+    const reportedCurrency = result.value?.currency?.trim().toUpperCase();
+    const expectedCurrency = data.currency.trim().toUpperCase();
+    if (reportedCurrency && reportedCurrency !== expectedCurrency) {
+      return Err(
+        new CommerceValidationError(
+          `Payment capture currency mismatch: expected ${expectedCurrency}, received ${reportedCurrency}.`,
+        ),
+      );
+    }
     const isCapturedStatus =
       captureStatus === undefined || CAPTURED_PAYMENT_STATUSES.has(captureStatus);
+
+    // Reject under-capture on synchronous full checkout capture (e.g. Rs. 1
+    // captured for an Rs. 8,900 order) so an underpaid order never passes checkout.
+    if (
+      isCapturedStatus &&
+      !isCodProviderId(providerId) &&
+      typeof reported === "number" &&
+      reported > 0 &&
+      reported !== data.total
+    ) {
+      return Err(
+        new CommerceValidationError(
+          `Payment capture amount mismatch: expected ${data.total} ${expectedCurrency} minor units, received ${reported}.`,
+        ),
+      );
+    }
 
     // Never fabricate a full capture when the adapter explicitly reports a
     // non-captured status (e.g. "pending") or when a COD adapter returns 0.
@@ -387,16 +412,22 @@ export const sendConfirmationStep: Step<
         }
       | undefined;
 
-    if (!data.customerId || !email?.send) {
+    if ((!data.customerId && !data.customerEmail) || !email?.send) {
       return Ok({ sent: false });
     }
 
     try {
-      const customer = await customers.getByUserId(data.customerId, ctx.hook.actor);
-      if (customer.ok && customer.value?.email) {
+      let recipientEmail = data.customerEmail;
+      if (data.customerId) {
+        const customer = await customers.getByUserId(data.customerId, ctx.hook.actor);
+        if (customer.ok && customer.value?.email) {
+          recipientEmail = customer.value.email;
+        }
+      }
+      if (recipientEmail) {
         await email.send({
           template: "order-confirmation",
-          to: customer.value.email,
+          to: recipientEmail,
           data: { orderId: data.checkoutId, total: data.total, currency: data.currency },
         });
         return Ok({ sent: true });

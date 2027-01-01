@@ -1,7 +1,9 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 import type { Kernel } from "../../../runtime/kernel.js";
 import type { CreateCartInput, AddCartItemInput } from "../../../modules/cart/schemas.js";
-import { createCartRoute, addCartItemRoute, updateCartItemQuantityRoute, getCartRoute, removeCartItemRoute, listCartsRoute, recoverCartRoute } from "../schemas/carts.js";
+import { createCartRoute, addCartItemRoute, updateCartItemQuantityRoute, getCartRoute, removeCartItemRoute, listCartsRoute, recoverCartRoute, quoteCartRoute } from "../schemas/carts.js";
+import { computeOrderPricing } from "../../../modules/orders/quote.js";
+import type { ShippingAddress } from "../../../modules/shipping/calculator.js";
 import { type AppEnv, errorBody, mapErrorToStatus, parsePagination, requireMethodPerm, requirePerm } from "../utils.js";
 
 export function cartRoutes(kernel: Kernel) {
@@ -93,6 +95,64 @@ export function cartRoutes(kernel: Kernel) {
         mapErrorToStatus(result.error),
       );
     return c.json({ data: result.value });
+  });
+
+  // @ts-expect-error -- openapi handler union return type
+  router.openapi(quoteCartRoute, async (c) => {
+    const actor = c.get("actor");
+    const secretHeader = c.req.header("x-cart-secret") ?? undefined;
+    const cartResult = await kernel.services.cart.getById(
+      c.req.param("id"),
+      actor,
+      undefined,
+      secretHeader,
+    );
+    if (!cartResult.ok) {
+      return c.json(errorBody(cartResult.error), mapErrorToStatus(cartResult.error));
+    }
+
+    const cart = cartResult.value;
+    if (cart.lineItems.length === 0) {
+      return c.json(
+        { error: { code: "VALIDATION_FAILED", message: "Cannot quote an empty cart." } },
+        422,
+      );
+    }
+
+    let body: {
+      currency?: string;
+      promotionCodes?: string[];
+      shippingAddress?: ShippingAddress;
+    } = {};
+    try {
+      const parsed = c.req.valid("json");
+      if (parsed && typeof parsed === "object") {
+        body = parsed as typeof body;
+      }
+    } catch {
+      // Optional body — empty POST body is valid for a default delivery quote.
+    }
+
+    try {
+      const breakdown = await computeOrderPricing(
+        kernel,
+        {
+          currency: body.currency ?? cart.currency ?? "USD",
+          lineItems: cart.lineItems.map((item) => ({
+            entityId: item.entityId,
+            quantity: item.quantity,
+            ...(item.variantId != null ? { variantId: item.variantId } : {}),
+          })),
+          ...(cart.customerId != null ? { customerId: cart.customerId } : {}),
+          ...(body.promotionCodes !== undefined ? { promotionCodes: body.promotionCodes } : {}),
+          ...(body.shippingAddress !== undefined ? { shippingAddress: body.shippingAddress } : {}),
+        },
+        actor,
+      );
+      return c.json({ data: breakdown });
+    } catch (error) {
+      return c.json(errorBody(error), mapErrorToStatus(error));
+    }
   });
 
   // @ts-expect-error -- openapi() enforces strict response typing but our handler

@@ -64,11 +64,11 @@ const QuoteLineItemSchema = z.object({
 });
 
 const QuoteAddressSchema = z.object({
-  line1: z.string(),
+  line1: z.string().optional(),
   line2: z.string().optional(),
-  city: z.string(),
+  city: z.string().optional(),
   state: z.string().optional(),
-  postalCode: z.string(),
+  postalCode: z.string().optional(),
   country: z.string(),
 });
 

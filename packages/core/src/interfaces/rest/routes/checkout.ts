@@ -133,6 +133,17 @@ export function checkoutRoutes(kernel: Kernel) {
       body.phone?.trim() ||
       body.shippingAddress?.phone?.trim() ||
       undefined;
+    const customerEmail =
+      body.customerEmail?.trim() ||
+      body.email?.trim() ||
+      body.shippingAddress?.email?.trim() ||
+      cartAccess.value.email?.trim() ||
+      undefined;
+    const orderNote =
+      body.note?.trim() ||
+      body.orderNote?.trim() ||
+      body.customerNote?.trim() ||
+      undefined;
     const checkoutData: CheckoutData = {
       checkoutId: crypto.randomUUID(),
       orderId,
@@ -154,7 +165,9 @@ export function checkoutRoutes(kernel: Kernel) {
       shippingTotal: 0,
       total: 0,
       ...(body.customerId !== undefined ? { customerId: body.customerId } : {}),
+      ...(customerEmail !== undefined ? { customerEmail } : {}),
       ...(customerPhone !== undefined ? { customerPhone } : {}),
+      ...(orderNote !== undefined ? { note: orderNote } : {}),
       ...(body.customerGroupIds !== undefined
         ? { customerGroupIds: body.customerGroupIds }
         : {}),
@@ -166,14 +179,21 @@ export function checkoutRoutes(kernel: Kernel) {
             shippingAddress: {
               line1: body.shippingAddress.line1,
               city: body.shippingAddress.city,
-              postalCode: body.shippingAddress.postalCode,
               country: body.shippingAddress.country,
+              ...(body.shippingAddress.postalCode != null && body.shippingAddress.postalCode.trim() !== ""
+                ? { postalCode: body.shippingAddress.postalCode.trim() }
+                : {}),
               ...(body.shippingAddress.line2 != null ? { line2: body.shippingAddress.line2 } : {}),
               ...(body.shippingAddress.state != null ? { state: body.shippingAddress.state } : {}),
               ...(body.shippingAddress.phone?.trim()
                 ? { phone: body.shippingAddress.phone.trim() }
                 : customerPhone !== undefined
                   ? { phone: customerPhone }
+                  : {}),
+              ...(body.shippingAddress.email?.trim()
+                ? { email: body.shippingAddress.email.trim() }
+                : customerEmail !== undefined
+                  ? { email: customerEmail }
                   : {}),
               ...(body.shippingAddress.firstName != null ? { firstName: body.shippingAddress.firstName } : {}),
               ...(body.shippingAddress.lastName != null ? { lastName: body.shippingAddress.lastName } : {}),
@@ -254,23 +274,31 @@ export function checkoutRoutes(kernel: Kernel) {
       );
       const resolvedPhone =
         processed.customerPhone ?? processed.shippingAddress?.phone ?? undefined;
+      const resolvedEmail =
+        processed.customerEmail ?? processed.shippingAddress?.email ?? undefined;
+      const resolvedNote = processed.note ?? undefined;
 
-      // Persist the customer's phone onto their profile when not already set
+      // Persist the customer's phone / email onto their profile when not already set
       // so order lookup and fulfillment have it without requiring a separate PATCH.
-      if (customerUuid && resolvedPhone) {
+      if (customerUuid && (resolvedPhone || resolvedEmail)) {
         try {
           const existingCustomer = await kernel.services.customers.getById(customerUuid, actor);
-          if (existingCustomer.ok && !existingCustomer.value.phone) {
-            await kernel.services.customers.updateByUserId(
-              existingCustomer.value.userId,
-              { phone: resolvedPhone },
-              actor,
-            );
+          if (existingCustomer.ok) {
+            const updates: { phone?: string; email?: string } = {};
+            if (resolvedPhone && !existingCustomer.value.phone) updates.phone = resolvedPhone;
+            if (resolvedEmail && !existingCustomer.value.email) updates.email = resolvedEmail;
+            if (updates.phone || updates.email) {
+              await kernel.services.customers.updateByUserId(
+                existingCustomer.value.userId,
+                updates,
+                actor,
+              );
+            }
           }
-        } catch (phoneError) {
+        } catch (contactError) {
           kernel.logger.warn(
-            `Failed to persist customer phone during checkout for customer ${customerUuid}.`,
-            { error: describeError(phoneError) },
+            `Failed to persist customer contact details during checkout for customer ${customerUuid}.`,
+            { error: describeError(contactError) },
           );
         }
       }
@@ -299,7 +327,9 @@ export function checkoutRoutes(kernel: Kernel) {
           promotionCodes: processed.promotionCodes,
           appliedPromotions: processed.appliedPromotions,
           shippingAddress: processed.shippingAddress,
+          ...(resolvedEmail !== undefined ? { customerEmail: resolvedEmail } : {}),
           ...(resolvedPhone !== undefined ? { customerPhone: resolvedPhone } : {}),
+          ...(resolvedNote !== undefined ? { note: resolvedNote, orderNote: resolvedNote } : {}),
         },
         lineItems: processed.lineItems.map((lineItem) => {
           const payload = {

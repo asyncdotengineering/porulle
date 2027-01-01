@@ -36,8 +36,8 @@ const mockPaymentAdapter = {
       clientSecret: "secret_test",
     });
   },
-  async capturePayment() {
-    return Ok({ id: "pi_test_" + Date.now(), status: "succeeded", amountCaptured: 1000 });
+  async capturePayment(paymentIntentId: string, amount?: number) {
+    return Ok({ id: paymentIntentId, status: "succeeded", amountCaptured: amount ?? 1000 });
   },
   async refundPayment() {
     return Ok({ id: "re_test_" + Date.now(), status: "succeeded", amountRefunded: 1000 });

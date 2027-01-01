@@ -1848,7 +1848,7 @@ export class OrderService {
             paymentIntentId: string,
             amount?: number,
             paymentMethodId?: string,
-          ): Promise<{ ok: boolean; value?: { status?: string; amountCaptured?: number }; error?: unknown }>;
+          ): Promise<{ ok: boolean; value?: { status?: string; amountCaptured?: number; currency?: string }; error?: unknown }>;
         }
       | undefined;
     if (!payments?.capture) {
@@ -1874,9 +1874,18 @@ export class OrderService {
       return Err(toCommerceError(captureResult.error));
     }
 
+    const reportedCurrency = captureResult.value?.currency?.trim().toUpperCase();
+    const expectedCurrency = order.currency.trim().toUpperCase();
+    if (reportedCurrency && reportedCurrency !== expectedCurrency) {
+      return Err(
+        new CommerceValidationError(
+          `Payment capture currency mismatch: order requires ${expectedCurrency}, received ${reportedCurrency}.`,
+        ),
+      );
+    }
+
     // Respect non-captured statuses (e.g. "pending") and COD zero-captures
-    // instead of fabricating a full capture; keep back-compat for synchronous
-    // succeeded captures whose mock omits a positive amountCaptured.
+    // instead of fabricating a full capture; reject under-capture mismatches.
     const captureStatus = captureResult.value?.status?.toLowerCase();
     const isCapturedStatus =
       captureStatus === undefined ||
@@ -1888,6 +1897,19 @@ export class OrderService {
       paymentMethodId?.toLowerCase() === "cash_on_delivery" ||
       paymentMethodId?.toLowerCase() === "cash-on-delivery";
     const reported = captureResult.value?.amountCaptured;
+    if (
+      isCapturedStatus &&
+      !isCod &&
+      typeof reported === "number" &&
+      reported > 0 &&
+      reported !== amountToCapture
+    ) {
+      return Err(
+        new CommerceValidationError(
+          `Payment capture amount mismatch: expected ${amountToCapture} ${expectedCurrency} minor units, received ${reported}.`,
+        ),
+      );
+    }
     const amountCaptured = !isCapturedStatus
       ? Math.max(0, typeof reported === "number" ? reported : 0)
       : typeof reported === "number" && reported > 0

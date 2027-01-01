@@ -26,6 +26,14 @@ export const CheckoutBodySchema = z.object({
     description: "URL where the payment provider returns the shopper after cancellation.",
   }),
   customerId: z.string().optional().openapi({ example: "customer-uuid-or-user-id" }),
+  customerEmail: z.string().email().optional().openapi({
+    example: "shopper@example.com",
+    description: "Customer contact email persisted on the order (required for guest order confirmation & lookup).",
+  }),
+  email: z.string().email().optional().openapi({
+    example: "shopper@example.com",
+    description: "Alias for customerEmail.",
+  }),
   customerPhone: z.string().min(3).max(64).optional().openapi({
     example: "+94771234567",
     description: "Customer contact phone number persisted on the order and linked customer profile.",
@@ -33,6 +41,18 @@ export const CheckoutBodySchema = z.object({
   phone: z.string().min(3).max(64).optional().openapi({
     example: "+94771234567",
     description: "Alias for customerPhone.",
+  }),
+  note: z.string().max(2000).optional().openapi({
+    example: "Leave at the front gate.",
+    description: "Optional delivery or order note from the shopper.",
+  }),
+  orderNote: z.string().max(2000).optional().openapi({
+    example: "Leave at the front gate.",
+    description: "Alias for note.",
+  }),
+  customerNote: z.string().max(2000).optional().openapi({
+    example: "Leave at the front gate.",
+    description: "Alias for note.",
   }),
   customerGroupIds: z.array(z.string()).optional(),
   currency: z.string().length(3).optional().openapi({ example: "USD" }),
@@ -42,9 +62,10 @@ export const CheckoutBodySchema = z.object({
     line2: z.string().optional(),
     city: z.string(),
     state: z.string().optional(),
-    postalCode: z.string(),
+    postalCode: z.string().optional(),
     country: z.string(),
     phone: z.string().min(3).max(64).optional(),
+    email: z.string().email().optional(),
     firstName: z.string().optional(),
     lastName: z.string().optional(),
     name: z.string().optional(),

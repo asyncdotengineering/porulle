@@ -66,7 +66,9 @@ export interface CheckoutData {
   orderId?: string;
   cartId: string;
   customerId?: string;
+  customerEmail?: string;
   customerPhone?: string;
+  note?: string;
   customerGroupIds?: string[];
   currency: string;
   /** Porulle payment adapter/provider id, e.g. `stripe`. */
@@ -630,6 +632,7 @@ export const authorizePayment: BeforeHook<CheckoutData> = async ({
       organizationId: resolveOrgIdForCommerce(context.actor, context.commerceConfig),
       checkoutId: data.checkoutId,
       cartId: data.cartId,
+      ...(data.customerEmail !== undefined ? { customerEmail: data.customerEmail } : {}),
       ...(data.customerPhone !== undefined ? { customerPhone: data.customerPhone } : {}),
     },
     ...(data.customerId !== undefined ? { customerId: data.customerId } : {}),
@@ -682,10 +685,16 @@ export const completeCheckout: AfterHook<OrderResult> = async ({
     | string
     | undefined;
 
+  const customerEmail =
+    typeof order.metadata?.customerEmail === "string"
+      ? order.metadata.customerEmail
+      : undefined;
+
   const checkoutData: CheckoutData = {
     checkoutId: order.id,
     cartId: (order.metadata?.cartId as string) ?? "",
     ...(order.customerId != null ? { customerId: order.customerId } : {}),
+    ...(customerEmail !== undefined ? { customerEmail } : {}),
     currency: order.currency,
     paymentMethodId,
     lineItems: (order.lineItems ?? []).map((li) => ({
