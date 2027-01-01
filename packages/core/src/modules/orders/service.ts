@@ -1161,6 +1161,7 @@ export class OrderService {
                 paymentId: string,
                 amount: number,
                 reason?: string,
+                paymentMethodId?: string,
               ): Promise<unknown>;
             }
           | undefined;
@@ -1181,10 +1182,14 @@ export class OrderService {
               ? Math.min(input.refundAmount, maxRefund)
               : maxRefund;
           if (refundAmount > 0) {
+            const paymentMethodId =
+              ((order as Record<string, unknown>).paymentMethodId as string | null | undefined) ??
+              undefined;
             await payments.refund(
               paymentIntentId,
               refundAmount,
               input.reason ?? `order_${input.newStatus}`,
+              paymentMethodId,
             );
           }
         }
@@ -1497,7 +1502,7 @@ export class OrderService {
     // Move money if a captured payment exists — clamped to what remains.
     if (found.order.paymentIntentId && (found.order.amountCaptured ?? 0) > 0) {
       const payments = this.deps.services.payments as
-        | { refund(paymentId: string, amount: number, reason?: string): Promise<unknown> }
+        | { refund(paymentId: string, amount: number, reason?: string, paymentMethodId?: string): Promise<unknown> }
         | undefined;
       if (payments?.refund) {
         const priorRefunds = await this.repo.findRefundsByOrderId(orderId, ctx);
@@ -1513,6 +1518,7 @@ export class OrderService {
             found.order.paymentIntentId,
             payAmount,
             input.reason ?? "line_refund",
+            found.order.paymentMethodId ?? undefined,
           );
         }
       }
@@ -1842,7 +1848,7 @@ export class OrderService {
             paymentIntentId: string,
             amount?: number,
             paymentMethodId?: string,
-          ): Promise<{ ok: boolean; value?: { amountCaptured?: number }; error?: unknown }>;
+          ): Promise<{ ok: boolean; value?: { status?: string; amountCaptured?: number }; error?: unknown }>;
         }
       | undefined;
     if (!payments?.capture) {
@@ -1868,10 +1874,27 @@ export class OrderService {
       return Err(toCommerceError(captureResult.error));
     }
 
-    // Trust the adapter's reported figure only when it sends a positive one;
-    // otherwise record the amount we asked to capture (never a swallowed 0).
+    // Respect non-captured statuses (e.g. "pending") and COD zero-captures
+    // instead of fabricating a full capture; keep back-compat for synchronous
+    // succeeded captures whose mock omits a positive amountCaptured.
+    const captureStatus = captureResult.value?.status?.toLowerCase();
+    const isCapturedStatus =
+      captureStatus === undefined ||
+      captureStatus === "succeeded" ||
+      captureStatus === "captured" ||
+      captureStatus === "paid";
+    const isCod =
+      paymentMethodId?.toLowerCase() === "cod" ||
+      paymentMethodId?.toLowerCase() === "cash_on_delivery" ||
+      paymentMethodId?.toLowerCase() === "cash-on-delivery";
     const reported = captureResult.value?.amountCaptured;
-    const amountCaptured = reported && reported > 0 ? reported : amountToCapture;
+    const amountCaptured = !isCapturedStatus
+      ? Math.max(0, typeof reported === "number" ? reported : 0)
+      : typeof reported === "number" && reported > 0
+        ? reported
+        : isCod
+          ? 0
+          : amountToCapture;
     await this.repo.update(orderId, { amountCaptured }, ctx);
 
     const refreshed = await this.repo.findById(orgId, orderId, ctx);

@@ -25,6 +25,14 @@ export interface PaymentWebhookEvent {
   id: string;
   type: string;
   data: unknown;
+  /** Optional normalized order id extracted by the adapter. */
+  orderId?: string;
+  /** Optional normalized organization id extracted by the adapter. */
+  organizationId?: string;
+  /** Optional captured amount in minor units extracted by the adapter. */
+  amountCaptured?: number;
+  /** Optional normalized lifecycle outcome for provider-agnostic webhook reconciliation. */
+  outcome?: "paid" | "failed" | "refunded" | "pending";
 }
 
 export interface CreatePaymentIntentParams {

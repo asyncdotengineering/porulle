@@ -37,16 +37,47 @@ interface PaymentsServiceLike {
   capture(
     paymentIntentId: string,
     amount?: number,
+    paymentMethodId?: string,
   ): Promise<{
     ok: boolean;
-    value?: { amountCaptured: number };
+    value?: { status?: string; amountCaptured: number };
     error?: { message: string };
   }>;
   refund(
     paymentId: string,
     amount: number,
     reason?: string,
+    paymentMethodId?: string,
   ): Promise<unknown>;
+}
+
+/**
+ * Payment intent statuses that represent asynchronous or deferred payment
+ * collection (e.g. Cash on Delivery, hosted redirects like PayHere, bank
+ * transfers). Checkout must NOT synchronously capture these intents or mark
+ * the order as paid — payment is settled later via webhook or manual capture.
+ */
+const DEFERRED_PAYMENT_INTENT_STATUSES = new Set([
+  "pending",
+  "requires_action",
+  "requires_payment_method",
+  "awaiting_payment",
+  "awaiting_collection",
+  "processing",
+  "open",
+]);
+
+/** Capture statuses indicating funds were actually collected. */
+const CAPTURED_PAYMENT_STATUSES = new Set([
+  "succeeded",
+  "captured",
+  "paid",
+]);
+
+function isCodProviderId(providerId: string | undefined): boolean {
+  if (!providerId) return false;
+  const normalized = providerId.toLowerCase();
+  return normalized === "cod" || normalized === "cash_on_delivery" || normalized === "cash-on-delivery";
 }
 
 interface OrdersServiceLike {
@@ -178,7 +209,7 @@ export const reserveInventoryStep: Step<
  */
 export const capturePaymentStep: Step<
   CheckoutData,
-  { paymentIntentId: string; amount: number }
+  { paymentIntentId: string; amount: number; paymentMethodId?: string | undefined }
 > = {
   id: "capture-payment",
 
@@ -191,11 +222,50 @@ export const capturePaymentStep: Step<
       );
     }
 
+    const providerId = data.paymentMethodId || undefined;
+    const orders = ctx.hook.services.orders as {
+      updateOrder?(
+        orderId: string,
+        data: { amountCaptured?: number },
+        actor?: unknown,
+      ): Promise<{ ok: boolean }>;
+    };
+
+    const normalizedIntentStatus = data.paymentIntentStatus?.toLowerCase();
+    const isDeferredIntent =
+      Boolean(data.paymentRedirectUrl) ||
+      (normalizedIntentStatus !== undefined &&
+        DEFERRED_PAYMENT_INTENT_STATUSES.has(normalizedIntentStatus));
+
+    // Deferred / async payment flows (COD, hosted redirect gateways like PayHere):
+    // do not synchronously capture at checkout and explicitly record amountCaptured = 0
+    // so downstream refund/cancel guards never treat an unpaid order as paid.
+    if (isDeferredIntent) {
+      if (orders.updateOrder) {
+        const updated = await orders.updateOrder(
+          data.checkoutId,
+          { amountCaptured: 0 },
+          ctx.hook.actor,
+        );
+        if (!updated.ok) {
+          return Err(new CommerceValidationError("Failed to persist initial captured payment amount."));
+        }
+      }
+      return Ok({
+        paymentIntentId: data.paymentIntentId,
+        amount: 0,
+        paymentMethodId: providerId,
+      });
+    }
+
     const payments = ctx.hook.services.payments as PaymentsServiceLike;
-    // Capture the full checkout total. Pass it explicitly — an adapter that
-    // returns 0 for an omitted amount (dev mock, some custom adapters) would
-    // otherwise cause a $0 capture to be recorded on every order.
-    const result = await payments.capture(data.paymentIntentId, data.total);
+    // Always pass providerId so multi-gateway setups never fall back to adapters[0]
+    // (e.g. capturing a PayHere/card order through a COD adapter).
+    const result = await payments.capture(
+      data.paymentIntentId,
+      data.total,
+      providerId,
+    );
 
     if (!result.ok) {
       return Err(
@@ -204,17 +274,25 @@ export const capturePaymentStep: Step<
         ),
       );
     }
-    const orders = ctx.hook.services.orders as {
-      updateOrder?(
-        orderId: string,
-        data: { amountCaptured?: number },
-        actor?: unknown,
-      ): Promise<{ ok: boolean }>;
-    };
+
+    const captureStatus = result.value?.status?.toLowerCase();
+    const reported = result.value?.amountCaptured;
+    const isCapturedStatus =
+      captureStatus === undefined || CAPTURED_PAYMENT_STATUSES.has(captureStatus);
+
+    // Never fabricate a full capture when the adapter explicitly reports a
+    // non-captured status (e.g. "pending") or when a COD adapter returns 0.
+    // Preserve back-compat for synchronous card/test mocks that return
+    // `{ status: "succeeded", amountCaptured: 0 }` without echoing the amount.
+    const amountCaptured = !isCapturedStatus
+      ? Math.max(0, typeof reported === "number" ? reported : 0)
+      : typeof reported === "number" && reported > 0
+        ? reported
+        : isCodProviderId(providerId)
+          ? 0
+          : data.total;
+
     if (orders.updateOrder) {
-      // Record the adapter's positive figure, else the total we captured.
-      const reported = result.value?.amountCaptured;
-      const amountCaptured = reported && reported > 0 ? reported : data.total;
       const updated = await orders.updateOrder(
         data.checkoutId,
         { amountCaptured },
@@ -225,15 +303,21 @@ export const capturePaymentStep: Step<
       }
     }
 
-    return Ok({ paymentIntentId: data.paymentIntentId, amount: data.total });
+    return Ok({
+      paymentIntentId: data.paymentIntentId,
+      amount: amountCaptured,
+      paymentMethodId: providerId,
+    });
   },
 
-  async compensate({ paymentIntentId, amount }, ctx) {
+  async compensate({ paymentIntentId, amount, paymentMethodId }, ctx) {
+    if (amount <= 0) return;
     const payments = ctx.hook.services.payments as PaymentsServiceLike;
     await payments.refund(
       paymentIntentId,
       amount,
       "Checkout compensation: downstream step failed after payment capture",
+      paymentMethodId,
     );
   },
 };

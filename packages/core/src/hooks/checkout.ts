@@ -26,6 +26,7 @@ export interface OrderResult {
   taxTotal?: number | undefined;
   shippingTotal?: number | undefined;
   grandTotal?: number | undefined;
+  paymentMethodId?: string | null | undefined;
   metadata?: Record<string, unknown> | null | undefined;
   lineItems?: Array<{
     entityId: string;
@@ -65,6 +66,7 @@ export interface CheckoutData {
   orderId?: string;
   cartId: string;
   customerId?: string;
+  customerPhone?: string;
   customerGroupIds?: string[];
   currency: string;
   /** Porulle payment adapter/provider id, e.g. `stripe`. */
@@ -83,6 +85,7 @@ export interface CheckoutData {
   total: number;
   promotionCodes?: string[];
   paymentIntentId?: string;
+  paymentIntentStatus?: string | undefined;
   paymentClientSecret?: string | undefined;
   paymentRedirectUrl?: string | undefined;
   shippingAddress?: ShippingAddress;
@@ -606,7 +609,7 @@ export const authorizePayment: BeforeHook<CheckoutData> = async ({
       metadata: Record<string, unknown>;
     }): Promise<{
       ok: boolean;
-      value?: { id: string; clientSecret?: string | null; redirectUrl?: string | null };
+      value?: { id: string; status?: string; clientSecret?: string | null; redirectUrl?: string | null };
       error?: { message: string };
     }>;
   };
@@ -627,6 +630,7 @@ export const authorizePayment: BeforeHook<CheckoutData> = async ({
       organizationId: resolveOrgIdForCommerce(context.actor, context.commerceConfig),
       checkoutId: data.checkoutId,
       cartId: data.cartId,
+      ...(data.customerPhone !== undefined ? { customerPhone: data.customerPhone } : {}),
     },
     ...(data.customerId !== undefined ? { customerId: data.customerId } : {}),
   });
@@ -638,9 +642,13 @@ export const authorizePayment: BeforeHook<CheckoutData> = async ({
   }
 
   data.paymentIntentId = authorized.value.id;
+  data.paymentIntentStatus = authorized.value.status;
   data.paymentClientSecret = authorized.value.clientSecret ?? undefined;
   data.paymentRedirectUrl = authorized.value.redirectUrl ?? undefined;
   context.context.paymentIntentId = authorized.value.id;
+  context.context.paymentMethodId = data.paymentMethodId;
+  context.context.paymentIntentStatus = authorized.value.status;
+  context.context.paymentRedirectUrl = authorized.value.redirectUrl ?? undefined;
   return data;
 };
 
@@ -663,13 +671,23 @@ export const completeCheckout: AfterHook<OrderResult> = async ({
   const paymentIntentId = context.context.paymentIntentId as
     | string
     | undefined;
+  const paymentMethodId =
+    (context.context.paymentMethodId as string | undefined) ??
+    order.paymentMethodId ??
+    "";
+  const paymentIntentStatus = context.context.paymentIntentStatus as
+    | string
+    | undefined;
+  const paymentRedirectUrl = context.context.paymentRedirectUrl as
+    | string
+    | undefined;
 
   const checkoutData: CheckoutData = {
     checkoutId: order.id,
     cartId: (order.metadata?.cartId as string) ?? "",
     ...(order.customerId != null ? { customerId: order.customerId } : {}),
     currency: order.currency,
-    paymentMethodId: (context.context.paymentMethodId as string) ?? "",
+    paymentMethodId,
     lineItems: (order.lineItems ?? []).map((li) => ({
       id: li.entityId,
       entityId: li.entityId,
@@ -686,6 +704,8 @@ export const completeCheckout: AfterHook<OrderResult> = async ({
     shippingTotal: order.shippingTotal ?? 0,
     total: order.grandTotal ?? 0,
     ...(paymentIntentId != null ? { paymentIntentId } : {}),
+    ...(paymentIntentStatus != null ? { paymentIntentStatus } : {}),
+    ...(paymentRedirectUrl != null ? { paymentRedirectUrl } : {}),
   };
 
   const compensationCtx: CompensationContext = {

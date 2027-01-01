@@ -105,7 +105,7 @@ export class OrdersRepository {
     ];
     if (qDigits.length >= 3) {
       matchers.push(
-        sql`regexp_replace(coalesce(${customers.phone}, ''), '[^0-9]', '', 'g') ILIKE ${`%${qDigits}%`}`,
+        sql`regexp_replace(coalesce(${customers.phone}, ${orders.metadata} ->> 'customerPhone', ${orders.metadata} -> 'shippingAddress' ->> 'phone', ''), '[^0-9]', '', 'g') ILIKE ${`%${qDigits}%`}`,
       );
     }
 
@@ -123,7 +123,7 @@ export class OrdersRepository {
         customerId: customers.id,
         firstName: customers.firstName,
         lastName: customers.lastName,
-        phone: customers.phone,
+        phone: sql<string | null>`coalesce(${customers.phone}, ${orders.metadata} ->> 'customerPhone', ${orders.metadata} -> 'shippingAddress' ->> 'phone')`,
       })
       .from(orders)
       .leftJoin(customers, eq(orders.customerId, customers.id))
