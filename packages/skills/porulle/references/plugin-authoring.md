@@ -153,37 +153,6 @@ Handler context:
 
 Routes auto-appear in OpenAPI spec at `/api/doc` and Swagger UI at `/api/reference`.
 
-## MCP Tools (toolBuilder)
-
-```ts
-import { toolBuilder } from "@porulle/core";
-import { z } from "zod";
-
-mcpTools: (ctx) => {
-  const db = ctx.database.db;
-  if (!db) return [];
-
-  const t = toolBuilder("my-plugin", "Manage my plugin features.");
-
-  t.action("list", "List all items.")
-    .input(z.object({ limit: z.number().optional() }))
-    .handler(async ({ limit }) => {
-      return db.select().from(myTable).limit(limit ?? 10);
-    });
-
-  t.action("get", "Get item by ID.")
-    .input(z.object({ id: z.string().describe("Item UUID") }))
-    .handler(async ({ id }) => {
-      const [row] = await db.select().from(myTable).where(eq(myTable.id, id));
-      return row ?? { error: "Not found" };
-    });
-
-  return t.build(ctx);
-},
-```
-
-The `toolBuilder` automatically creates the `action` enum, merges Zod schemas, generates descriptions, and handles dispatch.
-
 ## Analytics Models
 
 ```ts

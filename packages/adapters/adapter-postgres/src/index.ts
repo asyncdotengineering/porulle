@@ -102,22 +102,17 @@ export class DatabaseScopeError extends Error {
 /**
  * Opens the invocation's database scope. Nested calls join the enclosing scope.
  * Required around Worker entrypoints that use {@link hyperdriveAdapter}.
- * Cleans up any `pg.Pool` created in this scope on exit so idle timers and
- * sockets are never retained across invocations.
+ *
+ * Per Cloudflare Workers Hyperdrive guidance, this intentionally does NOT call
+ * `pool.end()` when the response resolves: queries started before the response
+ * (or continuing inside `ctx.waitUntil` / post-response hooks) must be allowed
+ * to finish. Scoped pools instead use a short `idleTimeoutMillis` and
+ * `allowExitOnIdle: true` so idle connections release promptly without pinning
+ * the event loop.
  */
 export function withDatabaseScope<T>(fn: () => Promise<T>): Promise<T> {
   if (databaseScope.getStore()) return fn();
-  const entries = new Map<string, ScopedEntry>();
-  return databaseScope.run(entries, async () => {
-    try {
-      return await fn();
-    } finally {
-      for (const { pool } of entries.values()) {
-        void pool.end().catch(() => undefined);
-      }
-      entries.clear();
-    }
-  });
+  return databaseScope.run(new Map<string, ScopedEntry>(), fn);
 }
 
 function scopeClient(connectionString: string): PostgresDrizzleClient {
@@ -130,7 +125,13 @@ function scopeClient(connectionString: string): PostgresDrizzleClient {
   const existing = store.get(connectionString);
   if (existing) return existing.db;
 
-  const pool = new Pool({ connectionString, max: 5, connectionTimeoutMillis: 30_000 });
+  const pool = new Pool({
+    connectionString,
+    max: 5,
+    connectionTimeoutMillis: 30_000,
+    idleTimeoutMillis: 1_000,
+    allowExitOnIdle: true,
+  });
   attachPoolErrorHandler(pool);
   const db = drizzleFromPool(pool);
   store.set(connectionString, { db, pool });

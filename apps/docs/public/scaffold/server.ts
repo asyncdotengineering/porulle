@@ -24,7 +24,7 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
     {
       store: config.storeName,
       restApi: `http://localhost:${info.port}/api`,
-      mcp: `http://localhost:${info.port}/mcp`,
+      openapi: `http://localhost:${info.port}/api/doc`,
       health: `http://localhost:${info.port}/health`,
     },
     "Porulle store started",

@@ -26,7 +26,6 @@ The engine is **not a monolith** — developers pick only the plugins they need.
 - Use `isNull(column)` for SQL `IS NULL` checks — never pass `null` to Drizzle's `eq()`
 - Import database tables from `@porulle/core/schema` — not from internal paths
 - Use the `router()` builder for plugin routes — not raw Hono route registration
-- Use `toolBuilder()` for MCP tools — not manual JSON Schema definitions
 - Run `bunx drizzle-kit push` after adding or modifying schema tables
 
 **Never do these:**
@@ -41,7 +40,7 @@ The engine is **not a monolith** — developers pick only the plugins they need.
 
 | Package | Purpose | Install |
 |---------|---------|---------|
-| `@porulle/core` | Engine, config, plugins, hooks, router, MCP tools | Always required |
+| `@porulle/core` | Engine, config, plugins, hooks, router, OpenAPI | Always required |
 | `@porulle/adapter-postgres` | PostgreSQL database adapter | Always required |
 | `@porulle/sdk` | Generic typed client, React hooks, codegen CLI | Frontend apps, scripts |
 | `@porulle/adapter-stripe` | Stripe payments | Online payments |
@@ -93,6 +92,8 @@ export default defineConfig({
   database: { provider: "postgresql" },
   databaseAdapter: postgresAdapter({ connectionString: process.env.DATABASE_URL ?? "postgres://localhost:5432/my_store" }),
   auth: {
+    defaultOrganizationId: "org_default",
+    storeResolver: () => "org_default",
     requireEmailVerification: false,
     apiKeys: { enabled: true },
     trustedOrigins: ["http://localhost:3000"],
@@ -148,7 +149,7 @@ The skill includes detailed reference files for specific tasks. Read them when n
 
 | Task | Reference File |
 |------|---------------|
-| Creating a plugin (schema, hooks, routes, MCP tools, permissions) | `references/plugin-authoring.md` |
+| Creating a plugin (schema, hooks, routes, permissions) | `references/plugin-authoring.md` |
 | Defining routes with the `router()` builder, or registering hooks | `references/routes-and-hooks.md` |
 | Database schema, custom tables, extending core tables, Drizzle patterns | `references/schema-and-database.md` |
 | Using the SDK, React hooks, consuming the API from a frontend | `references/sdk-and-frontend.md` |
@@ -234,12 +235,13 @@ const res = await app.request("http://localhost/api/my-plugin/", {
 expect(res.status).toBe(200);
 ```
 
-## OpenAPI & MCP
+## OpenAPI & Discovery
 
+- **REST API**: `/api/*` — catalog, carts, checkout, orders, inventory, payments, customers, webhooks
 - **OpenAPI spec**: `GET /api/doc` (JSON) — import into Postman, Insomnia, or use for SDK generation
 - **Swagger UI**: `GET /api/reference` — interactive API explorer
-- **MCP endpoint**: `/mcp` — AI agents connect here for tool discovery and execution
 - **System prompt**: `import { COMMERCE_AGENT_SYSTEM_PROMPT } from "@porulle/core"` — grounds AI agents in the analytics semantic layer
+- **MCP**: `@porulle/core` does **not** mount a `/mcp` endpoint by default — connect agents via the OpenAPI REST endpoints (`/api/*`, `/api/doc`) or mount an MCP handler explicitly in your host application.
 
 ## Architecture Notes
 
