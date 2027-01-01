@@ -1,12 +1,13 @@
 import { join, resolve } from "node:path";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { defineCommand } from "citty";
 import consola from "consola";
-import { downloadTemplate } from "giget";
 import { copyDir, readCliVersion, readJson, writeJson } from "../utils.js";
 
 const currentDir = fileURLToPath(new URL(".", import.meta.url));
+const bundledTemplatesDir = resolve(currentDir, "../../templates");
+const VALID_TEMPLATE_NAME = /^[a-z0-9][a-z0-9_-]*$/i;
 
 interface PackageJsonShape {
   name?: string;
@@ -41,10 +42,18 @@ export function pinPorulleDependencies(
   }
 }
 
+export function listBundledTemplates(): string[] {
+  if (!existsSync(bundledTemplatesDir)) return [];
+  return readdirSync(bundledTemplatesDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+}
+
 export const initCommand = defineCommand({
   meta: {
     name: "init",
-    description: "Scaffold a UnifiedCommerce project",
+    description: "Scaffold a Porulle commerce project from bundled offline templates",
   },
   args: {
     projectName: {
@@ -59,21 +68,29 @@ export const initCommand = defineCommand({
   },
   async run({ args }) {
     const projectName = String(args.projectName);
+    const templateName = String(args.template);
     const destination = resolve(process.cwd(), projectName);
 
     if (existsSync(destination)) {
       throw new Error(`Directory ${destination} already exists.`);
     }
 
-    const localTemplatePath = resolve(currentDir, "../../templates", String(args.template));
-
-    if (existsSync(localTemplatePath)) {
-      await copyDir(localTemplatePath, destination);
-    } else {
-      await downloadTemplate(`gh:unifiedcommerce/templates/${String(args.template)}`, {
-        dir: destination,
-      });
+    const available = listBundledTemplates();
+    if (!VALID_TEMPLATE_NAME.test(templateName)) {
+      throw new Error(
+        `Invalid template "${templateName}". Available bundled templates: ${available.join(", ") || "(none)"}.`,
+      );
     }
+
+    const localTemplatePath = resolve(bundledTemplatesDir, templateName);
+    if (!existsSync(localTemplatePath)) {
+      throw new Error(
+        `Unknown template "${templateName}". Available bundled templates: ${available.join(", ") || "(none)"}.`,
+      );
+    }
+
+    // Templates are always bundled inside @porulle/cli — never fetched from a remote repository.
+    await copyDir(localTemplatePath, destination);
 
     const packageJsonPath = join(destination, "package.json");
     if (existsSync(packageJsonPath)) {
@@ -89,7 +106,9 @@ export const initCommand = defineCommand({
     consola.success(`Project created at ${destination}`);
     consola.info(`Next steps:`);
     consola.info(`  cd ${projectName}`);
+    consola.info(`  cp .env.example .env`);
     consola.info(`  bun install`);
+    consola.info(`  bun run db:push`);
     consola.info(`  bun run dev`);
   },
 });

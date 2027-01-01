@@ -1,4 +1,5 @@
 /// <reference types="node" />
+import "./src/load-env.js";
 import { defineConfig } from "drizzle-kit";
 
 export default defineConfig({

@@ -1,8 +1,16 @@
+import "./src/load-env.js";
 import { consoleEmailAdapter, defineConfig } from "@porulle/core";
 import { postgresAdapter } from "@porulle/adapter-postgres";
 import { localStorageAdapter } from "@porulle/adapter-local-storage";
 
-const DATABASE_URL = process.env.DATABASE_URL!;
+const DATABASE_URL = process.env.DATABASE_URL;
+if (!DATABASE_URL) {
+  throw new Error(
+    "DATABASE_URL is not set. Copy .env.example to .env and configure your PostgreSQL connection string.",
+  );
+}
+
+const DEFAULT_ORG_ID = process.env.PORULLE_ORG_ID ?? "org_default";
 
 export default defineConfig({
   storeName: "Starter Store",
@@ -21,6 +29,10 @@ export default defineConfig({
   email: consoleEmailAdapter(),
 
   auth: {
+    defaultOrganizationId: DEFAULT_ORG_ID,
+    // Resolve anonymous storefront requests to the default store so guest carts
+    // and public catalog browsing work out of the box.
+    storeResolver: () => DEFAULT_ORG_ID,
     requireEmailVerification: false,
     apiKeys: { enabled: true },
     trustedOrigins: ["http://localhost:4000"],
