@@ -1,5 +1,19 @@
 # @porulle/core
 
+## 0.92.0
+
+### Minor Changes
+
+- - **Security & starter reliability (`@porulle/cli`, PR [#221](https://github.com/asyncdotengineering/porulle/issues/221))**: Remove remote `gh:unifiedcommerce/templates` download (`giget`) and bundle `templates/` directly inside `@porulle/cli` so `porulle init` works completely offline. Generated starter auto-loads `.env` on first run (Bun, Node, tsx, drizzle-kit), configures `auth.defaultOrganizationId` + `auth.storeResolver`, and enables guest carts by default.
+  - **Orders, payments & phone invariants (`@porulle/core`, PR [#222](https://github.com/asyncdotengineering/porulle/issues/222))**:
+    - COD and deferred/hosted-redirect orders (`pending`, `requires_action`, `redirectUrl`, etc.) are no longer synchronously captured or recorded as fully paid (`amountCaptured = 0`, `status = "pending"`).
+    - Multi-gateway capture and refund paths always forward `order.paymentMethodId` so PayHere/card orders are never routed through `adapters[0]` (e.g. COD).
+    - `POST /api/payments/webhook/:provider` reconciles paid webhooks for any registered provider (including PayHere-style `*.payment.success` / `*.paid` / normalized `outcome: "paid"`), enforcing cross-provider isolation and Stripe vocabulary isolation (T3), recording `amountCaptured` and moving orders from `pending` to `confirmed`.
+    - Checkout accepts and persists `shippingAddress.phone` and top-level `customerPhone` / `phone` onto order metadata, linked customer profiles, and `/api/orders/lookup`.
+  - **Pool lifetime & skill accuracy (`@porulle/adapter-postgres`, skills, PR [#223](https://github.com/asyncdotengineering/porulle/issues/223))**:
+    - Remove `pool.end()` from `withDatabaseScope`'s `finally` block (aligning with Cloudflare Workers Hyperdrive guidance and `adapters.mdx`), setting `idleTimeoutMillis: 1_000` and `allowExitOnIdle: true` so in-flight and post-response queries never hang.
+    - Remove stale `/mcp` and `toolBuilder` claims from `packages/skills/porulle/SKILL.md` and docs scaffold.
+
 ## 0.91.1
 
 ### Patch Changes
