@@ -1,5 +1,12 @@
 # @porulle/adapter-pg-search
 
+## 0.93.0
+
+### Patch Changes
+
+- Updated dependencies []:
+  - @porulle/core@0.93.0
+
 ## 0.92.0
 
 ### Patch Changes

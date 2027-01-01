@@ -1,5 +1,19 @@
 # @porulle/core
 
+## 0.93.0
+
+### Minor Changes
+
+- - **Fresh-DB starter default organization (`@porulle/cli`, PR [#224](https://github.com/asyncdotengineering/porulle/issues/224))**: Remove `auth.defaultOrganizationId` from the starter template (and `PORULLE_ORG_ID` from `.env.example`) while keeping `storeResolver: () => "org_default"` so Porulle automatically creates `org_default` in an empty database on first boot and anonymous guest carts succeed without manual DB seeding.
+  - **Currency-agnostic payment amount & currency validation (`@porulle/core`, `@porulle/adapter-stripe`, PR [#224](https://github.com/asyncdotengineering/porulle/issues/224))**:
+    - Add ISO-4217 currency-agnostic reconciliation (`reconciliation.ts`) supporting 0-, 2-, and 3-decimal currencies with exact integer parsing.
+    - `POST /api/payments/webhook/:provider` rejects any `"paid"` event with missing amount, missing currency, mismatched currency, or under-/over-payment with HTTP 422 (leaving the order `pending` with `amountCaptured = 0`).
+    - `capturePaymentStep` and `OrdersService.capture` reject mismatched capture currency and under-captured amounts.
+  - **Complete guest checkout (`@porulle/core`, PR [#224](https://github.com/asyncdotengineering/porulle/issues/224))**:
+    - Add guest-accessible `POST /api/carts/:id/quote` (authenticated by `x-cart-secret` or customer ownership) so guests see exact delivery charges (`shippingTotal`) and order totals before placing an order.
+    - Make `postalCode` optional across `ShippingAddress`, `TaxAddress`, checkout, and quote schemas.
+    - Add `email`/`customerEmail` and `note`/`orderNote`/`customerNote` fields to checkout, persist them on order metadata, enable guest confirmation emails, and search `metadata->>'customerEmail'` in `/api/orders/lookup`.
+
 ## 0.92.0
 
 ### Minor Changes
