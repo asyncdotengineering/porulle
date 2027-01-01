@@ -128,6 +128,11 @@ export function checkoutRoutes(kernel: Kernel) {
           `checkout:${resolveOrgIdForCommerce(actor, kernel.config)}:${idempotencyScope}:${body.idempotencyKey}`,
         )
       : crypto.randomUUID();
+    const customerPhone =
+      body.customerPhone?.trim() ||
+      body.phone?.trim() ||
+      body.shippingAddress?.phone?.trim() ||
+      undefined;
     const checkoutData: CheckoutData = {
       checkoutId: crypto.randomUUID(),
       orderId,
@@ -149,6 +154,7 @@ export function checkoutRoutes(kernel: Kernel) {
       shippingTotal: 0,
       total: 0,
       ...(body.customerId !== undefined ? { customerId: body.customerId } : {}),
+      ...(customerPhone !== undefined ? { customerPhone } : {}),
       ...(body.customerGroupIds !== undefined
         ? { customerGroupIds: body.customerGroupIds }
         : {}),
@@ -164,6 +170,14 @@ export function checkoutRoutes(kernel: Kernel) {
               country: body.shippingAddress.country,
               ...(body.shippingAddress.line2 != null ? { line2: body.shippingAddress.line2 } : {}),
               ...(body.shippingAddress.state != null ? { state: body.shippingAddress.state } : {}),
+              ...(body.shippingAddress.phone?.trim()
+                ? { phone: body.shippingAddress.phone.trim() }
+                : customerPhone !== undefined
+                  ? { phone: customerPhone }
+                  : {}),
+              ...(body.shippingAddress.firstName != null ? { firstName: body.shippingAddress.firstName } : {}),
+              ...(body.shippingAddress.lastName != null ? { lastName: body.shippingAddress.lastName } : {}),
+              ...(body.shippingAddress.name != null ? { name: body.shippingAddress.name } : {}),
             },
           }
         : {}),
@@ -238,6 +252,28 @@ export function checkoutRoutes(kernel: Kernel) {
         actor,
         processed.customerId,
       );
+      const resolvedPhone =
+        processed.customerPhone ?? processed.shippingAddress?.phone ?? undefined;
+
+      // Persist the customer's phone onto their profile when not already set
+      // so order lookup and fulfillment have it without requiring a separate PATCH.
+      if (customerUuid && resolvedPhone) {
+        try {
+          const existingCustomer = await kernel.services.customers.getById(customerUuid, actor);
+          if (existingCustomer.ok && !existingCustomer.value.phone) {
+            await kernel.services.customers.updateByUserId(
+              existingCustomer.value.userId,
+              { phone: resolvedPhone },
+              actor,
+            );
+          }
+        } catch (phoneError) {
+          kernel.logger.warn(
+            `Failed to persist customer phone during checkout for customer ${customerUuid}.`,
+            { error: describeError(phoneError) },
+          );
+        }
+      }
 
       const orderPayload = {
         id: processed.orderId ?? orderId,
@@ -263,6 +299,7 @@ export function checkoutRoutes(kernel: Kernel) {
           promotionCodes: processed.promotionCodes,
           appliedPromotions: processed.appliedPromotions,
           shippingAddress: processed.shippingAddress,
+          ...(resolvedPhone !== undefined ? { customerPhone: resolvedPhone } : {}),
         },
         lineItems: processed.lineItems.map((lineItem) => {
           const payload = {

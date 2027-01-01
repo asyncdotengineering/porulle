@@ -8,6 +8,11 @@ export interface ShippingAddress {
   state?: string;
   city?: string;
   line1?: string;
+  line2?: string;
+  phone?: string;
+  firstName?: string;
+  lastName?: string;
+  name?: string;
 }
 
 export interface ShippingLineItem {

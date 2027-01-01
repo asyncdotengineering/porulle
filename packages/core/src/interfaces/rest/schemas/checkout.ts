@@ -26,6 +26,14 @@ export const CheckoutBodySchema = z.object({
     description: "URL where the payment provider returns the shopper after cancellation.",
   }),
   customerId: z.string().optional().openapi({ example: "customer-uuid-or-user-id" }),
+  customerPhone: z.string().min(3).max(64).optional().openapi({
+    example: "+94771234567",
+    description: "Customer contact phone number persisted on the order and linked customer profile.",
+  }),
+  phone: z.string().min(3).max(64).optional().openapi({
+    example: "+94771234567",
+    description: "Alias for customerPhone.",
+  }),
   customerGroupIds: z.array(z.string()).optional(),
   currency: z.string().length(3).optional().openapi({ example: "USD" }),
   promotionCodes: z.array(z.string()).optional().openapi({ example: ["SUMMER10"] }),
@@ -36,6 +44,10 @@ export const CheckoutBodySchema = z.object({
     state: z.string().optional(),
     postalCode: z.string(),
     country: z.string(),
+    phone: z.string().min(3).max(64).optional(),
+    firstName: z.string().optional(),
+    lastName: z.string().optional(),
+    name: z.string().optional(),
   }).optional(),
 }).openapi("CheckoutRequest");
 
