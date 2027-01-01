@@ -97,6 +97,7 @@ export function stripePayment(options: StripeAdapterOptions): PaymentAdapter {
           id: captured.id,
           status: captured.status,
           amountCaptured: captured.amount_received,
+          ...(captured.currency ? { currency: captured.currency.toUpperCase() } : {}),
         });
       } catch (error) {
         return Err({

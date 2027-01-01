@@ -13,6 +13,8 @@ export interface PaymentCapture {
   id: string;
   status: string;
   amountCaptured: number;
+  /** Optional ISO-4217 currency code reported by the gateway on capture. */
+  currency?: string;
 }
 
 export interface PaymentRefund {
@@ -31,6 +33,8 @@ export interface PaymentWebhookEvent {
   organizationId?: string;
   /** Optional captured amount in minor units extracted by the adapter. */
   amountCaptured?: number;
+  /** Optional ISO-4217 currency code extracted by the adapter. */
+  currency?: string;
   /** Optional normalized lifecycle outcome for provider-agnostic webhook reconciliation. */
   outcome?: "paid" | "failed" | "refunded" | "pending";
 }

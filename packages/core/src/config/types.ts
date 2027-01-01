@@ -425,7 +425,7 @@ export interface TaxConfig {
   adapter?: TaxAdapter;
   defaultFromAddress?: {
     country: string;
-    postalCode: string;
+    postalCode?: string;
     state?: string;
     city?: string;
     line1?: string;

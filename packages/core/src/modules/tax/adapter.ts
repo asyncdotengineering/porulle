@@ -2,7 +2,7 @@ import type { Result } from "../../kernel/result.js";
 
 export interface TaxAddress {
   country: string;
-  postalCode: string;
+  postalCode?: string;
   state?: string;
   city?: string;
   line1?: string;

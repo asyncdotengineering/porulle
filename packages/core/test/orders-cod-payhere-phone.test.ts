@@ -339,11 +339,15 @@ describe("orders, payments (COD & PayHere), webhooks, and customer phone invaria
         return Ok(undefined);
       },
       async verifyWebhook(req) {
-        const body = (await req.json()) as { eventId: string; type: string; orderId: string; amountCaptured?: number };
+        const body = (await req.json()) as { eventId: string; type: string; orderId: string; amountCaptured?: number; currency?: string };
         return Ok({
           id: body.eventId,
           type: body.type,
-          data: { orderId: body.orderId, ...(body.amountCaptured !== undefined ? { amountCaptured: body.amountCaptured } : {}) },
+          data: {
+            orderId: body.orderId,
+            ...(body.amountCaptured !== undefined ? { amountCaptured: body.amountCaptured } : {}),
+            ...(body.currency !== undefined ? { currency: body.currency } : {}),
+          },
         });
       },
     };
@@ -388,7 +392,7 @@ describe("orders, payments (COD & PayHere), webhooks, and customer phone invaria
       const whRes = await makeRequest(harness.server, {
         method: "POST",
         url: "http://localhost/api/payments/webhook/payhere",
-        body: { eventId: "evt_ph_paid_1", type: "payhere.payment.success", orderId: order.id, amountCaptured: 8900 },
+        body: { eventId: "evt_ph_paid_1", type: "payhere.payment.success", orderId: order.id, amountCaptured: 8900, currency: "LKR" },
       });
       expect(whRes.status).toBe(200);
 

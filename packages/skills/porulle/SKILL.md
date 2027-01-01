@@ -92,7 +92,6 @@ export default defineConfig({
   database: { provider: "postgresql" },
   databaseAdapter: postgresAdapter({ connectionString: process.env.DATABASE_URL ?? "postgres://localhost:5432/my_store" }),
   auth: {
-    defaultOrganizationId: "org_default",
     storeResolver: () => "org_default",
     requireEmailVerification: false,
     apiKeys: { enabled: true },

@@ -10,8 +10,6 @@ if (!DATABASE_URL) {
   );
 }
 
-const DEFAULT_ORG_ID = process.env.PORULLE_ORG_ID ?? "org_default";
-
 export default defineConfig({
   storeName: "Starter Store",
   version: "1.0.0",
@@ -29,10 +27,11 @@ export default defineConfig({
   email: consoleEmailAdapter(),
 
   auth: {
-    defaultOrganizationId: DEFAULT_ORG_ID,
     // Resolve anonymous storefront requests to the default store so guest carts
-    // and public catalog browsing work out of the box.
-    storeResolver: () => DEFAULT_ORG_ID,
+    // and public catalog browsing work out of the box. Leaving
+    // defaultOrganizationId unset lets Porulle create org_default automatically
+    // in a fresh database on first boot.
+    storeResolver: () => "org_default",
     requireEmailVerification: false,
     apiKeys: { enabled: true },
     trustedOrigins: ["http://localhost:4000"],

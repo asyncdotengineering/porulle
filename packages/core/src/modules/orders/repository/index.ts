@@ -100,6 +100,7 @@ export class OrdersRepository {
     const matchers = [
       sql`${orders.orderNumber} ILIKE ${like}`,
       sql`${customers.email} ILIKE ${like}`,
+      sql`(${orders.metadata} ->> 'customerEmail') ILIKE ${like}`,
       sql`(coalesce(${customers.firstName}, '') || ' ' || coalesce(${customers.lastName}, '')) ILIKE ${like}`,
       sql`(${orders.metadata} ->> 'customerLabel') ILIKE ${like}`,
     ];

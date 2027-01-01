@@ -58,9 +58,10 @@ describe("porulle init — offline bundled starter & first-run invariants", () =
       expect(pkg.name).toBe("my-offline-store");
       expect(pkg.dependencies["@porulle/core"]).toMatch(/^\^\d+\.\d+\.\d+/);
 
-      // Starter config must declare defaultOrganizationId + storeResolver (guest carts)
+      // Starter config must declare storeResolver (guest carts) and MUST NOT hardcode
+      // defaultOrganizationId so Porulle automatically creates org_default in a fresh DB.
       const configSource = await readFile(join(projectDir, "commerce.config.ts"), "utf8");
-      expect(configSource).toContain("defaultOrganizationId");
+      expect(configSource).not.toMatch(/defaultOrganizationId\s*:/);
       expect(configSource).toContain("storeResolver");
       expect(configSource).toContain("load-env");
 
@@ -154,7 +155,8 @@ describe("porulle init — offline bundled starter & first-run invariants", () =
     const port = portMatch ? Number(portMatch[1]) : 5432;
     const dbUrl = `postgres://postgres:postgres@127.0.0.1:${port}/postgres`;
 
-    // Minimal tables required for /api/health + guest cart creation in the starter
+    // Fresh empty database schema — deliberately ZERO rows in `organization`!
+    // Porulle's boot must create the default organization automatically without manual seeding.
     await pg.exec(`
       CREATE TABLE IF NOT EXISTS organization (
         id TEXT PRIMARY KEY,
@@ -164,8 +166,6 @@ describe("porulle init — offline bundled starter & first-run invariants", () =
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         metadata TEXT
       );
-      INSERT INTO organization (id, name, slug) VALUES ('org_default', 'Starter Store', 'starter-store')
-      ON CONFLICT (id) DO NOTHING;
 
       CREATE TABLE IF NOT EXISTS carts (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -211,7 +211,6 @@ describe("porulle init — offline bundled starter & first-run invariants", () =
           `DATABASE_URL=${dbUrl}`,
           "BETTER_AUTH_SECRET=0123456789abcdef0123456789abcdef",
           "BETTER_AUTH_URL=http://localhost:4000",
-          "PORULLE_ORG_ID=org_default",
         ].join("\n"),
         "utf8",
       );

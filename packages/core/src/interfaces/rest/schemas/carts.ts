@@ -141,6 +141,63 @@ export const addCartItemRoute = createRoute({
   },
 });
 
+export const QuoteCartBodySchema = z.object({
+  currency: z.string().length(3).optional().openapi({ example: "USD" }),
+  promotionCodes: z.array(z.string()).optional().openapi({ example: ["SUMMER10"] }),
+  shippingAddress: z.object({
+    line1: z.string().optional(),
+    line2: z.string().optional(),
+    city: z.string().optional(),
+    state: z.string().optional(),
+    postalCode: z.string().optional(),
+    country: z.string(),
+  }).optional(),
+}).openapi("QuoteCartRequest");
+
+export const QuoteCartResponseSchema = z.object({
+  data: z.object({
+    currency: z.string(),
+    subtotal: z.number(),
+    discountTotal: z.number(),
+    shippingTotal: z.number(),
+    taxTotal: z.number(),
+    grandTotal: z.number(),
+    lineItems: z.array(z.object({
+      entityId: z.string(),
+      variantId: z.string().optional(),
+      quantity: z.number(),
+      unitPrice: z.number(),
+      totalPrice: z.number(),
+      discountAmount: z.number(),
+      taxAmount: z.number(),
+    })),
+  }),
+}).openapi("QuoteCartResponse");
+
+export const quoteCartRoute = createRoute({
+  method: "post",
+  path: "/{id}/quote",
+  tags: ["Carts"],
+  summary: "Preview cart totals including delivery charge before checkout",
+  description: "Calculates live prices, promotions, delivery charge (shippingTotal), tax, and grandTotal for a cart without creating an order or authorizing payment. Guests authenticate with x-cart-secret.",
+  request: {
+    params: CartIdParam,
+    body: {
+      content: {
+        "application/json": { schema: QuoteCartBodySchema },
+      },
+      required: false,
+    },
+  },
+  responses: {
+    200: {
+      content: { "application/json": { schema: QuoteCartResponseSchema } },
+      description: "Cart pricing breakdown including delivery charge.",
+    },
+    ...errorResponses,
+  },
+});
+
 export const updateCartItemQuantityRoute = createRoute({
   method: "patch",
   path: "/{id}/items/{itemId}",
