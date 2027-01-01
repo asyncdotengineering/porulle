@@ -16,8 +16,7 @@
   "dependencies": {
     "postgres": "^3.4.7",
     "citty": "^0.1.6",
-    "consola": "^3.4.2",
-    "giget": "^2.0.0"
+    "consola": "^3.4.2"
   },
   "optionalDependencies": {
     "@porulle/import-flat": "workspace:*",
@@ -40,6 +39,7 @@
   },
   "files": [
     "dist",
+    "templates",
     "README.md"
   ],
   "description": "The command-line tool. Scaffolds new stores, runs migrations, mints API keys, doctors broken setups.",

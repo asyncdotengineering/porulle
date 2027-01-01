@@ -1,3 +1,4 @@
+import "./load-env.js";
 import configPromise from "../commerce.config.js";
 import { createServer } from "@porulle/core";
 import { serve } from "@hono/node-server";
@@ -22,6 +23,6 @@ serve({ fetch: app.fetch, port: PORT }, (info) => {
       port: info.port,
       health: `http://localhost:${info.port}/api/health`,
     },
-    "UnifiedCommerce starter running",
+    "Porulle starter running",
   );
 });
